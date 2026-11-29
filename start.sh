@@ -26,8 +26,8 @@ DRAFT_WEIGHTS_TEMPLATE="${DRAFT_WEIGHTS_TEMPLATE:-}"
 CF_MLP_FILE="${CF_MLP_FILE:-$HOME/cfmlp_wave3.bin}"
 CF_MLP_LOSSLESS_FILE="${CF_MLP_LOSSLESS_FILE:-$HOME/cfmlp_cml.bin}"
 MAX_CTX="${MAX_CTX:-1048576}"
-SLOTS="${SLOTS:-32}"
-BIG_SLOTS="${BIG_SLOTS:-4}"
+SLOTS="${SLOTS:-48}"
+BIG_SLOTS="${BIG_SLOTS:-2}"
 ENABLE_VISION="${ENABLE_VISION:-0}"
 VISION_PORT="${VISION_PORT:-18950}"
 
@@ -46,16 +46,14 @@ test -s "$API_KEY_FILE" || { echo "ERROR: Missing API key at $API_KEY_FILE"; exi
 # Common lossless core flags
 ARGS=(
   "--max-ctx" "$MAX_CTX" "--slots" "$SLOTS" "--big-slots" "$BIG_SLOTS"
-  "--setenv" "DSGB10_BUDGET=1" "--setenv" "DSGB10_DRAFT1=6" "--setenv" "DSGB10_WIDE=128"
-  "--setenv" "DSGB10_WIDE_COST=24,2.2,57,1.1"
+  "--setenv" "DSGB10_BUDGET=1" "--setenv" "DSGB10_DRAFT1=6" "--setenv" "DSGB10_WIDE=256"
   "--setenv" "DSGB10_BATCH_PREFILL=512,4"
   "--draft-head4" "--draft-markov8" "--setenv" "DSGB10_HEAD4_C1=1"
   "--setenv" "DSGB10_CF_ALPHA=1.0" "--setenv" "DSGB10_CERT=1"
   "--setenv" "DSGB10_WIDE_SH=1" "--setenv" "DSGB10_WIDE_AR=2"
-  "--setenv" "DSGB10_L2PF=d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60"
   "--setenv" "DSGB10_PF_TUNE=${PICO_PF_TUNE:-hc,small,down}"
   "--setenv" "DSGB10_PF_DP=1" "--setenv" "DSGB10_PF_SH=1"
-  "--setenv" "DSGB10_PF_RSB=8,8,8"
+  "--setenv" "DSGB10_PF_RSB=16,8,8"
   "--setenv" "DSGB10_DRAFT_MAX=7"
   "--setenv" "DSGB10_REUSE_EXACT=1" "--setenv" "DSGB10_HEADG=2"
   "--setenv" "DSGB10_GSAMPLE=1" "--setenv" "DSGB10_GCOUPLE=0.8"
@@ -80,6 +78,9 @@ case "$PROFILE" in
     test -f "$CF_MLP_FILE" || { echo "ERROR: Missing $CF_MLP_FILE"; exit 1; }
     ARGS+=(
       "--setenv" "DSGB10_CF_MLP=$CF_MLP_FILE"
+      "--setenv" "DSGB10_WIDE_FP4=7"
+      "--setenv" "DSGB10_WIDE_COST=24,2.2,80,0.28"
+      "--setenv" "DSGB10_L2PF=d:d0=30,da=25,db=35,dh=25/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=60,w2=30,w3=15,w3i=30,w4=35"
       "--setenv" "DSGB10_PF_ATTN32=3"
       "--setenv" "DSGB10_PF_WOA_FP8=1"
       "--setenv" "DSGB10_PF_DENSE_FP4=4"
@@ -106,6 +107,8 @@ case "$PROFILE" in
     test -f "$CF_MLP_LOSSLESS_FILE" || { echo "ERROR: Missing $CF_MLP_LOSSLESS_FILE"; exit 1; }
     ARGS+=(
       "--setenv" "DSGB10_CF_MLP=$CF_MLP_LOSSLESS_FILE"
+      "--setenv" "DSGB10_WIDE_COST=24,2.2,57,1.1"
+      "--setenv" "DSGB10_L2PF=d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60"
       "--setenv" "DSGB10_PF_ATTN32=1"
       "--setenv" "DSGB10_PF_MOE_AT=0"
       "--setenv" "DSGB10_DRAFT_DYN=5"
