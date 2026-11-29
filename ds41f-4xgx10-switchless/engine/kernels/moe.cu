@@ -699,7 +699,8 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
   };
 
   int task = blockIdx.x;
-  bool pre = task < kJB;  // the first task is the shared expert's: its weights need nothing upstream
+  const bool sh4 = a.w.sh_w1_4 != nullptr;
+  bool pre = task < kJB && !sh4;  // the first task is the shared expert's: its weights need nothing upstream
   if (pre) {
     setup8(task);
     load8(c8a, s8a, p0);
@@ -721,7 +722,7 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
       for (int h = 0; h < 2; ++h) c[i][h][0] = c[i][h][1] = c[i][h][2] = c[i][h][3] = 0.f;
     const bool sh = task < kJB;
     const int u = sh ? 0 : task / kJB - 1, jb = task % kJB;
-    if (sh) {
+    if (sh && !sh4) {
       if (!pre) {
         setup8(jb);
         load8(c8a, s8a, p0);
@@ -734,14 +735,19 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
         comp8(c8b, s8b, p + KH);
       }
     } else {
-      const int e = U.id[u];
+      const int e = sh ? 0 : U.id[u];
       const uint8_t* w4[NT];
       const uint8_t* sr4[NT];
 #pragma unroll
       for (int i = 0; i < NT; ++i) {
         const int ti = wi_n * NT + i, tile = 2 * jb + (ti & 1);
-        w4[i] = (ti < 2 ? a.w.w1 : a.w.w3) + (size_t)e * kW13 + (size_t)tile * (kP1 * 512) + lane * 16;
-        sr4[i] = (ti < 2 ? a.w.s1 : a.w.s3) + (size_t)e * kS13 + (size_t)tile * (kP1 * 32) + g * 4;
+        if (sh) {
+          w4[i] = (ti < 2 ? a.w.sh_w1_4 : a.w.sh_w3_4) + (size_t)tile * (kP1 * 512) + lane * 16;
+          sr4[i] = (ti < 2 ? a.w.sh_s1_4 : a.w.sh_s3_4) + (size_t)tile * (kP1 * 32) + g * 4;
+        } else {
+          w4[i] = (ti < 2 ? a.w.w1 : a.w.w3) + (size_t)e * kW13 + (size_t)tile * (kP1 * 512) + lane * 16;
+          sr4[i] = (ti < 2 ? a.w.s1 : a.w.s3) + (size_t)e * kS13 + (size_t)tile * (kP1 * 32) + g * 4;
+        }
       }
       uint4 ba[KU][NT], bb[KU][NT];
       uint32_t sa[KU][NT], sb[KU][NT];
@@ -779,8 +785,8 @@ __global__ void __launch_bounds__(32 * (4 / NT) * WK, 1) k_moe_up_r16(Params a) 
 #pragma unroll
         for (int i = 0; i < NT; ++i) {
           const int ti = wi_n * NT + i, tile = 2 * jb + (ti & 1);
-          const ScaleCode& k = ti < 2 ? a.w.c1 : a.w.c3;
-          cw[i] = k.code + ((size_t)e * kT13 + tile) * kB13;
+          const ScaleCode& k = sh ? (ti < 2 ? a.w.sh_c1 : a.w.sh_c3) : (ti < 2 ? a.w.c1 : a.w.c3);
+          cw[i] = k.code + ((sh ? 0 : (size_t)e * kT13) + tile) * kB13;
           b4[i] = k.base4;
           fl[i] = code_flags_up(cw[i], p0);
         }
@@ -1104,12 +1110,16 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
   const bool live = g < M, live2 = g + 8 < M, odd = lane & 1, lo = t < 2, slive = odd ? live2 : live;
   const int tile0 = blockIdx.x * R;
   build_union(U, a, M);  // the router (gate) finished before moe_up let this grid start
-  const int nr = U.n * R, nunits = nr + 2 * R, nround = (nunits + W - 1) / W;
-  __shared__ uint32_t sfl[CS ? RB * kTopK * R : 1];  // CS: k_moe_down's flags
+  const bool sh4 = a.w.sh_w2_4 != nullptr;
+  const int nr = U.n * R, nunits = nr + (sh4 ? R : 2 * R), nround = (nunits + W - 1) / W;
+  __shared__ uint32_t sfl[CS ? (RB * kTopK + 1) * R : 1];  // CS: k_moe_down's flags
   if constexpr (CS) {
+    const int nfl = nr + (sh4 ? R : 0);
 #pragma unroll 1
-    for (int q = warp + W * lane; q < nr; q += 32 * W)
-      sfl[q] = __ldg(a.w.c2.code + ((size_t)U.id[q / R] * kT2 + tile0 + q % R) * kB2 + kP2);
+    for (int q = warp + W * lane; q < nfl; q += 32 * W) {
+      if (q < nr) sfl[q] = __ldg(a.w.c2.code + ((size_t)U.id[q / R] * kT2 + tile0 + q % R) * kB2 + kP2);
+      else sfl[q] = __ldg(a.w.sh_c2.code + (size_t)(tile0 + (q - nr)) * kB2 + kP2);
+    }
     __syncwarp();
   }
 
@@ -1119,6 +1129,12 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
       const size_t e = U.id[u];
       const uint8_t* w = a.w.w2 + e * kW2 + (size_t)tile * (kP2 * 512) + lane * 16;
       const uint8_t* sr = a.w.s2 + e * kS2 + (size_t)tile * (kP2 * 32) + g * 4;
+#pragma unroll
+      for (int p = 0; p < kP2; ++p) b[p] = ldg_stream128(w + p * 512), s[p] = ldg_stream32(sr + p * 32);
+    } else if (sh4) {
+      const int tile = tile0 + (q - nr);
+      const uint8_t* w = a.w.sh_w2_4 + (size_t)tile * (kP2 * 512) + lane * 16;
+      const uint8_t* sr = a.w.sh_s2_4 + (size_t)tile * (kP2 * 32) + g * 4;
 #pragma unroll
       for (int p = 0; p < kP2; ++p) b[p] = ldg_stream128(w + p * 512), s[p] = ldg_stream32(sr + p * 32);
     } else {
@@ -1133,13 +1149,13 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
   // unit q's outputs (bf16) into o [row][column of its tile]
   auto comp = [&](const uint4 (&b)[kP2], const uint32_t (&s)[kP2], int q, __nv_bfloat16 (&o)[RB][16]) {
     float c[2][4] = {};
-    const bool sh = q >= nr;
+    const bool sh = q >= nr, sh_fp8 = sh && !sh4;
     const int slot = sh ? RB * kTopK : q / R;
-    const uint8_t* base = a.hq + (size_t)slot * RB * kInter + (sh ? 16 * (t & 1) + 8 * (t >> 1) : 8 * t);
+    const uint8_t* base = a.hq + (size_t)slot * RB * kInter + (sh_fp8 ? 16 * (t & 1) + 8 * (t >> 1) : 8 * t);
     const uint8_t* arow = base + (size_t)(live ? g : 0) * kInter;
     const uint8_t* arow2 = base + (size_t)(live2 ? g + 8 : 0) * kInter;
     const uint8_t* srowm = a.hs + ((size_t)slot * RB + (odd ? (live2 ? g + 8 : 0) : (live ? g : 0))) * kJB;
-    if (!sh) {
+    if (!sh_fp8) {
 #pragma unroll
       for (int p = 0; p < kP2; ++p) {
         uint2 av[2], av2[2];
@@ -1159,14 +1175,14 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
         mma8h(c[0], av, av2, sfa, b[p], s[p], lo);
       }
     }
-    const int col = sh ? 8 * ((q - nr) & 1) + 2 * t : 2 * t;  // the shared expert: one 8-row half per unit
+    const int col = sh_fp8 ? 8 * ((q - nr) & 1) + 2 * t : 2 * t;
     if (live) {
       o[g][col] = __float2bfloat16_rn(c[0][0]), o[g][col + 1] = __float2bfloat16_rn(c[0][1]);
-      if (!sh) o[g][col + 8] = __float2bfloat16_rn(c[1][0]), o[g][col + 9] = __float2bfloat16_rn(c[1][1]);
+      if (!sh_fp8) o[g][col + 8] = __float2bfloat16_rn(c[1][0]), o[g][col + 9] = __float2bfloat16_rn(c[1][1]);
     }
     if (live2) {
       o[g + 8][col] = __float2bfloat16_rn(c[0][2]), o[g + 8][col + 1] = __float2bfloat16_rn(c[0][3]);
-      if (!sh) o[g + 8][col + 8] = __float2bfloat16_rn(c[1][2]), o[g + 8][col + 9] = __float2bfloat16_rn(c[1][3]);
+      if (!sh_fp8) o[g + 8][col + 8] = __float2bfloat16_rn(c[1][2]), o[g + 8][col + 9] = __float2bfloat16_rn(c[1][3]);
     }
   };
   auto load_cs = [&](uint4 (&b)[kP2], uint32_t& x, uint32_t& y, int q) {
@@ -1178,6 +1194,12 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
       for (int p = 0; p < kP2; ++p) b[p] = ldg_stream128(w + p * 512);
       code_load_down(a.w.c2.code + (e * kT2 + tile) * kB2, a.w.s2 + e * kS2 + (size_t)tile * (kP2 * 32), sfl[q], lane,
                      x, y);
+    } else if (sh4) {
+      const int tile = tile0 + (q - nr);
+      const uint8_t* w = a.w.sh_w2_4 + (size_t)tile * (kP2 * 512) + lane * 16;
+#pragma unroll
+      for (int p = 0; p < kP2; ++p) b[p] = ldg_stream128(w + p * 512);
+      code_load_down(a.w.sh_c2.code + (size_t)tile * kB2, a.w.sh_s2_4 + (size_t)tile * (kP2 * 32), sfl[q], lane, x, y);
     } else {
       const int qq = q - nr, tile = tile0 + qq / 2, nt = 2 * tile + (qq & 1);
       const uint8_t* w = a.w.sh_w2 + (size_t)nt * 8 * kInter + g * 64 + 16 * t;
@@ -1188,15 +1210,17 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
   };
   auto comp_cs = [&](const uint4 (&b)[kP2], uint32_t x, uint32_t y, int q, __nv_bfloat16 (&o)[RB][16]) {
     float c[2][4] = {};
-    const bool sh = q >= nr;
+    const bool sh = q >= nr, sh_fp8 = sh && !sh4;
     const int slot = sh ? RB * kTopK : q / R;
-    const uint8_t* base = a.hq + (size_t)slot * RB * kInter + (sh ? 16 * (t & 1) + 8 * (t >> 1) : 8 * t);
+    const uint8_t* base = a.hq + (size_t)slot * RB * kInter + (sh_fp8 ? 16 * (t & 1) + 8 * (t >> 1) : 8 * t);
     const uint8_t* arow = base + (size_t)(live ? g : 0) * kInter;
     const uint8_t* arow2 = base + (size_t)(live2 ? g + 8 : 0) * kInter;
     const uint8_t* srowm = a.hs + ((size_t)slot * RB + (odd ? (live2 ? g + 8 : 0) : (live ? g : 0))) * kJB;
-    if (!sh) {
-      code_steps_down(sfl[q], x, y, g, a.w.c2.base4,
-                      a.w.s2 + (size_t)U.id[q / R] * kS2 + (size_t)(tile0 + q % R) * (kP2 * 32), [&](int p, uint32_t sc) {
+    if (!sh_fp8) {
+      const uint32_t base4 = sh ? a.w.sh_c2.base4 : a.w.c2.base4;
+      const uint8_t* sr = sh ? (a.w.sh_s2_4 + (size_t)(tile0 + (q - nr)) * (kP2 * 32))
+                             : (a.w.s2 + (size_t)U.id[q / R] * kS2 + (size_t)(tile0 + q % R) * (kP2 * 32));
+      code_steps_down(sfl[q], x, y, g, base4, sr, [&](int p, uint32_t sc) {
                         uint2 av[2], av2[2];
                         uint32_t sfa[2];
                         act_frag2(av, av2, sfa, arow, arow2, srowm, p, live, live2, slive);
@@ -1214,14 +1238,14 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
         mma8h(c[0], av, av2, sfa, b[p], __shfl_sync(~0u, x, p), lo);
       }
     }
-    const int col = sh ? 8 * ((q - nr) & 1) + 2 * t : 2 * t;
+    const int col = sh_fp8 ? 8 * ((q - nr) & 1) + 2 * t : 2 * t;
     if (live) {
       o[g][col] = __float2bfloat16_rn(c[0][0]), o[g][col + 1] = __float2bfloat16_rn(c[0][1]);
-      if (!sh) o[g][col + 8] = __float2bfloat16_rn(c[1][0]), o[g][col + 9] = __float2bfloat16_rn(c[1][1]);
+      if (!sh_fp8) o[g][col + 8] = __float2bfloat16_rn(c[1][0]), o[g][col + 9] = __float2bfloat16_rn(c[1][1]);
     }
     if (live2) {
       o[g + 8][col] = __float2bfloat16_rn(c[0][2]), o[g + 8][col + 1] = __float2bfloat16_rn(c[0][3]);
-      if (!sh) o[g + 8][col + 8] = __float2bfloat16_rn(c[1][2]), o[g + 8][col + 9] = __float2bfloat16_rn(c[1][3]);
+      if (!sh_fp8) o[g + 8][col + 8] = __float2bfloat16_rn(c[1][2]), o[g + 8][col + 9] = __float2bfloat16_rn(c[1][3]);
     }
   };
   // round k's units folded into this thread's sums: per output, its tile's routed units of the round in
@@ -1241,7 +1265,7 @@ __global__ void __launch_bounds__(32 * W, 1) k_moe_down_r16(Params a) {
         if (q >= nr) break;
         if (U.rows[q / R] >> m & 1) x += __bfloat162float(ob[jj][m][c16]);
       }
-      const int js = nr + 2 * tile + (c16 >> 3) - k * W;
+      const int js = nr + (sh4 ? tile : (2 * tile + (c16 >> 3))) - k * W;
       if (js >= 0 && js < W) x += __bfloat162float(ob[js][m][c16]);
       v[j] = x;
     }

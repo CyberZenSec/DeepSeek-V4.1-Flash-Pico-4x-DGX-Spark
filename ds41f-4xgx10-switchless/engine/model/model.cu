@@ -301,7 +301,7 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
                 (wide_fp4 & 1) != 0, (wide_fp4 & 2) != 0, (wide_fp4 & 4) != 0, (wide_fp4 & 8) != 0,
                 (wide_fp4 & 16) != 0);
   if ((dec_fp4 & 4) || (wide_fp4 & (2 | 16))) {
-    const size_t o8r = (wide_fp4 & (2 | 16)) ? (size_t)R : (size_t)dsk::kLowRows;
+    const size_t o8r = (wide_fp4 & (2 | 16)) ? (size_t)R : (size_t)kDecodeRows;
     o8q = dalloc<uint8_t>(o8r * kQ);
     o8s = dalloc<uint8_t>(o8r * (kQ / 32));
   }
@@ -869,13 +869,13 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   } else if (wide) {
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));
     dsk::gemm_fp8_p(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, st);
+  } else if (R <= kDecodeRows && w.wqb_4) {
+    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));
+    dsk::gemv_mxf4(oq, os, R, w.wqb_4, w.sqb_4, kQ, kQLora, q, dsk::GemvCfg{1, 2, 5}, st);
+    if (idx_src(L)) dsk::gemv_fp8(oq, os, R, w.ix_wqb, w.ix_sqb, kIdxQ, kQLora, iqpre, c8k, st);
   } else if (R > dsk::kLowRows && unfused16()) {  // night: wq_b's input normed once (oq/os are free until wo_a)
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));  // o: scratch for the bf16 copy
     dsk::gemv_fp8_multi(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st);
-  } else if (R <= dsk::kLowRows && w.wqb_4) {
-    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st);
-    dsk::gemv_mxf4(oq, os, R, w.wqb_4, w.sqb_4, kQ, kQLora, q, dsk::GemvCfg{1, 2, 5}, st);
-    if (idx_src(L)) dsk::gemv_fp8(oq, os, R, w.ix_wqb, w.ix_sqb, kIdxQ, kQLora, iqpre, c8k, st);
   } else {
     dsk::gemv_fp8_norm(qa, w.q_norm, kNormEps, R, qseg, idx_src(L) ? 2 : 1, kQLora, c8k, st);
   }
@@ -924,13 +924,13 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     const dsk::Fp8Seg bseg{w.wob, w.sob, part, kDim};
     dsk::gemm_fp8_p(oq, os, R, &bseg, 1, kOPart, st);
   } else {
-    if (R <= dsk::kLowRows && w.woa_4) {
+    if (R <= kDecodeRows && w.woa_4) {
       dsk::act_quant(o, R, kQ, o8q, o8s, st);
       dsk::gemv_mxf4_woa(o8q, o8s, R, w.woa_4, w.soa_4, kOPart, kWoaK, kOGroupRows, oq, os, dsk::GemvCfg{1, 2, 8}, st);
     } else {
       dsk::gemv_woa(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, cwoa, false, st, oq, os);
     }
-    if (R <= dsk::kLowRows && w.wob_4)
+    if (R <= kDecodeRows && w.wob_4)
       dsk::gemv_mxf4(oq, os, R, w.wob_4, w.sob_4, kDim, kOPart, part, dsk::GemvCfg{1, 1, 8}, st);
     else
       dsk::gemv_fp8(oq, os, R, w.wob, w.sob, kDim, kOPart, part, c8, st);
@@ -964,13 +964,13 @@ void Model::Impl::l2pf(int win, int L, int R) {
   const LayerW& w = lw[L];
   auto s8 = [](int N, int K) { return (size_t)((N + 31) / 32) * (K / 32); };  // an f8 tensor's scales
   const size_t ix = idx_src(L) ? (size_t)kIdxQ * kQLora : 0;
-  const bool fp4_lo = R <= dsk::kLowRows && dec_fp4 != 0;
+  const bool fp4_lo = R <= kDecodeRows && dec_fp4 != 0;
   const bool fp4_w = R > kDecodeRows && wide_fp4 != 0;
   const bool qb4 = (fp4_lo || (fp4_w && (wide_fp4 & 1))) && w.wqb_4;
   const bool oa4 = (fp4_lo || (fp4_w && (wide_fp4 & 16))) && w.woa_4;
   const bool ob4 = (fp4_lo || (fp4_w && (wide_fp4 & (2 | 16)))) && w.wob_4;
   const bool sh4 = (fp4_lo || (fp4_w && (wide_fp4 & 8))) && w.moe.sh_w1_4;
-  const bool g8 = ((R <= dsk::kLowRows) || (fp4_w && (wide_fp4 & 4))) && w.gate_8;
+  const bool g8 = ((R <= kDecodeRows) || (fp4_w && (wide_fp4 & 4))) && w.gate_8;
   const dsk::L2pfTarget t[dsk::kL2pfTargets] = {
       {{w.wqa, w.sqa, w.wkv, w.skv},
        {(size_t)kQaPart * kDim, s8(kQaPart, kDim), (size_t)kKvPart * kDim, s8(kKvPart, kDim)}},
@@ -1053,12 +1053,12 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       dsk::gemm_fp8w_f32_p(y, R, w.gate_8, w.gate_8s, kExperts, kDim, gl, st);
     else
       dsk::gemm_bf16_p(y, R, w.gate, kExperts, kDim, gl, st);
+  } else if (R <= kDecodeRows && w.gate_8) {
+    dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(cgate, R));
+    dsk::gemv_fp8w_f32(y, R, w.gate_8, w.gate_8s, kExperts, kDim, gl, cgate, st);
   } else if (R > dsk::kLowRows && unfused16()) {  // night: the gate on the normed rows (y is free after the attention)
     dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(cgate, R));
     dsk::gemv_bf16(y, R, w.gate, kExperts, kDim, gl, nullptr, cgate, false, st);
-  } else if (R <= dsk::kLowRows && w.gate_8) {
-    dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(cgate, R));
-    dsk::gemv_fp8w_f32(y, R, w.gate_8, w.gate_8s, kExperts, kDim, gl, cgate, st);
   } else {
     dsk::gemv_bf16_norm(yraw, w.ffn_norm, kNormEps, R, w.gate, kExperts, kDim, gl, nullptr, cgate, st, yq, ys);
   }
@@ -1368,7 +1368,7 @@ void Model::Impl::forward(int R, int ctx, uint32_t flags, Sink* sink, int pos0) 
 namespace {
 constexpr int kCertRowsCta = 16;                       // the head GEMV's output rows per CTA (chead: mt 2, wn 1)
 constexpr int kCertCtas = kVocabPart / kCertRowsCta;
-constexpr int kCertRows = 8;                           // step rows of a certified body, at most (argmax_rows: an even count)
+constexpr int kCertRows = 12;                           // step rows of a certified body, at most (argmax_rows: an even count)
 static_assert(kVocabPart % kCertRowsCta == 0 && kMaxSessRows <= kCertRows, "cert");
 
 // Row b = blockIdx.x: xn[b] = an upper bound of ||x_b||_2 (x the normed final hidden); cand[b] = this rank's largest
