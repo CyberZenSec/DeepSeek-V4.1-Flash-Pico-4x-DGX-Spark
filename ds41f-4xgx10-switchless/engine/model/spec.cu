@@ -607,6 +607,8 @@ class RingComm final : public dspark::Comm {
     if (n > (size_t)dspark::kWideRows * dspark::kDim) die("spec: all_reduce of %zu", n);
     if (!f32) {
       comm::allreduce_bf16(ch_, static_cast<const bf16*>(src), reinterpret_cast<bf16*>(dst), n, s);
+    } else if (n * 4 > ch_.cap) {
+      comm::allreduce_bulk_f32_bf16(ch_, static_cast<const float*>(src), reinterpret_cast<bf16*>(dst), n, s);
     } else {
       comm::allreduce_f32(ch_, static_cast<const float*>(src), f32_, n, s);
       ops::f32_to_bf16(f32_, reinterpret_cast<bf16*>(dst), (int)n, s);
@@ -647,7 +649,7 @@ class RingComm final : public dspark::Comm {
   cudaStream_t pf_s_ = nullptr;
   cudaEvent_t pf_fork_ = nullptr, pf_join_ = nullptr;
   bool pf_used_ = false;
-  static constexpr uint32_t kBlock = 262144;  // wide128: the one-pass drafter's 160 rows of wq_a + wkv (144 KB)
+  static constexpr uint32_t kBlock = 524288;  // wide128: the one-pass drafter's 160 rows of wq_a + wkv (144 KB)
   comm::DevChannel ch_;
   uint32_t *send_, *recv_;
   float* f32_;
@@ -1299,8 +1301,8 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
   if (!cg) sp.bnodes = nodes;
   // the gates, one kernel over the entries on, then the publication
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, tail.data(), nullptr, tail.size(), mode));
-  static_assert(ops::kMaxSess <= 32, "k_spec_gate_batch_all: a thread per entry");
-  k_spec_gate_batch_all<<<1, 32, 0, st>>>(in_d, sp.ss, sp.draft->batch_tokens(0), 8, sp.draft->batch_survival(0), 16,
+  static_assert(ops::kMaxSess <= 64, "k_spec_gate_batch_all: a thread per entry");
+  k_spec_gate_batch_all<<<1, 64, 0, st>>>(in_d, sp.ss, sp.draft->batch_tokens(0), 8, sp.draft->batch_survival(0), 16,
                                           out_h);
   k_spec_publish_batch<<<1, 32, 0, st>>>(in_d, out_h);
   CUDA_CHECK(cudaGetLastError());

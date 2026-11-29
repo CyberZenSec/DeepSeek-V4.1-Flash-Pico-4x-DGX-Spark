@@ -153,9 +153,10 @@ struct Model::Impl {
   bf16 *x, *mid, *y, *yraw, *sub, *part, *qa, *kvx, *q, *iqpre, *o, *hfin;
   float *pm[2], *a_pre, *a_post, *a_comb, *f_post, *f_comb, *hc_chunks, *amix;
   float *ckvf, *cscf, *wproj, *gl, *rwts, *ymoe, *logits, *lgath, *po, *pml;
-  uint8_t *yq, *ys, *oq, *os, *o8q = nullptr, *o8s = nullptr, *pack;
-  int dec_fp4 = 0;  // DSGB10_DEC_FP4 bitmask: 1=sh, 2=wob, 4=woa, 8=wqb
+  uint8_t *yq, *ys, *oq, *os, *o8q = nullptr, *o8s = nullptr, *y4q = nullptr, *y4s = nullptr, *pack;
+  int dec_fp4 = 0;   // DSGB10_DEC_FP4 bitmask: 1=sh, 2=wob, 4=woa, 8=wqb
   int dec_gate = 0;  // Wave 5C: DSGB10_DEC_GATE=1 (FP8 L1 decode router gate, L2..38)
+  int wide_fp4 = 0;  // Wave 6A: DSGB10_WIDE_FP4 bitmask: 1=wqb, 2=wob(+fp8 woa), 4=gate_8, 8=sh, 16=mxf4 woa
   uint32_t* dense_scratch;  // index_dense's counters and histograms (zero between launches)
   uint16_t *keys, *bkeys, *topkey[kIdxSlots], *poolkey;
   int *topk[kIdxSlots], *pool, *ridx;

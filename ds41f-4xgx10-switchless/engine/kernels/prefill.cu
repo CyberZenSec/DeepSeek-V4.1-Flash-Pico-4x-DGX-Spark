@@ -88,6 +88,15 @@ __device__ __forceinline__ void cp_async8(uint32_t dst, const void* src, bool pr
     cp_async8(dst, src, pred);
 }
 template <bool H>
+__device__ __forceinline__ void cp_async4(uint32_t dst, const void* src, bool pred, uint64_t pol) {
+  if constexpr (H)
+    asm volatile("cp.async.ca.shared.global.L2::cache_hint [%0], [%1], 4, %2, %3;\n" ::"r"(dst), "l"(src),
+                 "r"(pred ? 4 : 0), "l"(pol)
+                 : "memory");
+  else
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(dst), "l"(src), "r"(pred ? 4 : 0) : "memory");
+}
+template <bool H>
 __device__ __forceinline__ uint4 ldg128(const void* p, uint64_t pol) {
   if constexpr (!H) return ldg_stream128(p);
   uint4 r;
@@ -1044,6 +1053,8 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
 // Quantize BF16 [M][K] into lane-matched MXFP4 [M][K/2] + ue8m0 [M][K/32] (for DSGB10_PF_MOE_FP4=1).
 __global__ void __launch_bounds__(128) k_quant_mxf4_perm(const __nv_bfloat16* __restrict__ x, int M, int K,
                                                          uint8_t* __restrict__ xq4, uint8_t* __restrict__ xs4) {
+  pdl_launch_dependents();
+  pdl_wait();
   const int r = blockIdx.x;
   if (r >= M) return;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -1060,8 +1071,8 @@ __global__ void __launch_bounds__(128) k_quant_mxf4_perm(const __nv_bfloat16* __
 // Blackwell native 488-TFLOPS MXFP4 x MXFP4 up+SwiGLU kernel (DSGB10_PF_MOE_FP4=1).
 // Reads lane-matched MXFP4 activations [M][kDimP/2] + scales [M][kKB1P], writes lane-matched MXFP4 hq [P][kInterP/2].
 template <int KU, bool H, bool CS = false>
-__global__ void __launch_bounds__(128) k_moe_up_p_fp4(MoePArgs a) {
-  constexpr int KC = 64 * KU, KCB = KC / 2, NCH = kDimP / KC;
+__global__ void __launch_bounds__(128, KU == 1 ? 4 : KU == 2 ? 3 : 2) k_moe_up_p_fp4(MoePArgs a) {
+  constexpr int KC = 64 * KU, KCB = KC / 2, NCH = kDimP / KC, BMASK = (KC / 32) - 1;
   static_assert(NCH % 2 == 0, "chunks come in pairs");
   static_assert(32 % KU == 0, "a chunk's flags in one word");
   __shared__ __align__(16) uint8_t sA[2][kTileRows * KCB];
@@ -1094,12 +1105,22 @@ __global__ void __launch_bounds__(128) k_moe_up_p_fp4(MoePArgs a) {
 #pragma unroll
     for (int j = 0; j < kTileRows * (KC / 32) / 128; ++j) {
       const int i = tid + 128 * j, r = i / (KC / 32), blk = i % (KC / 32);
-      cp_async16<H>(sA0 + buf * kTileRows * KCB + r * KCB + 16 * (blk ^ (r & 7)),
+      cp_async16<H>(sA0 + buf * kTileRows * KCB + r * KCB + 16 * (blk ^ (r & BMASK)),
                     a.xq + (size_t)stok[r] * (kDimP / 2) + c * KCB + 16 * blk, r < rows, pol_x);
     }
-    if (tid < kTileRows)
-      cp_async8<H>(sS0 + buf * kTileRows * (KC / 32) + tid * (KC / 32),
-                   a.xs + (size_t)stok[tid] * kKB1P + c * (KC / 32), tid < rows, pol_x);
+    if constexpr (KU == 4) {
+      if (tid < kTileRows)
+        cp_async8<H>(sS0 + buf * kTileRows * 8 + tid * 8,
+                     a.xs + (size_t)stok[tid] * kKB1P + c * 8, tid < rows, pol_x);
+    } else if constexpr (KU == 2) {
+      if (tid < kTileRows)
+        cp_async4<H>(sS0 + buf * kTileRows * 4 + tid * 4,
+                     a.xs + (size_t)stok[tid] * kKB1P + c * 4, tid < rows, pol_x);
+    } else {
+      if (tid < kTileRows)
+        *reinterpret_cast<uint16_t*>(&sS[buf][tid * 2]) =
+            tid < rows ? *reinterpret_cast<const uint16_t*>(a.xs + (size_t)stok[tid] * kKB1P + c * 2) : 0x7F7Fu;
+    }
     cp_async_commit();
   };
   const uint8_t* w1p = a.w.w1 + (size_t)e * kW13P + ((size_t)nq * kP1P * 32 + lane) * 16;
@@ -1159,8 +1180,8 @@ __global__ void __launch_bounds__(128) k_moe_up_p_fp4(MoePArgs a) {
       for (int mi = 0; mi < 4; ++mi) {
         if (mi >= mt) break;
         const int r0 = mi * 16 + g, r1 = r0 + 8;
-        const int swz0 = 16 * (b0 ^ (r0 & 7)) + 4 * t;
-        const int swz1 = 16 * (b1 ^ (r0 & 7)) + 4 * t;
+        const int swz0 = 16 * (b0 ^ (r0 & BMASK)) + 4 * t;
+        const int swz1 = 16 * (b1 ^ (r0 & BMASK)) + 4 * t;
         af[mi][0] = *reinterpret_cast<const uint32_t*>(A + r0 * KCB + swz0);
         af[mi][1] = *reinterpret_cast<const uint32_t*>(A + r1 * KCB + swz0);
         af[mi][2] = *reinterpret_cast<const uint32_t*>(A + r0 * KCB + swz1);
@@ -1229,6 +1250,7 @@ __global__ void __launch_bounds__(128) k_moe_up_p_fp4(MoePArgs a) {
                          a.hs + (size_t)(base + r) * kKB2P + q * 2 + jb);
   }
 }
+
 
 // The fused combine for one (column block, row group) whose picks are all done: per row, the outputs
 // summed in ascending expert id in fp32, then the shared expert; 16 threads per row, 8 columns each.
@@ -1429,6 +1451,7 @@ __global__ void __launch_bounds__(128) k_moe_down_p(MoePArgs a) {
     for (int i = 0; i < nsgrp; ++i) combine_group<H>(a, ng, sgrp[i]);
   }
 }
+
 
 // Down, a CTA per (tile, a.gcb column blocks of 128): the tile's h rows go to shared memory once, w2
 // streams from global into registers D steps of 64 k ahead with no break between column blocks, and
@@ -2330,8 +2353,15 @@ void gemm_woa_fp8_p(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* 
   a.hq = q; a.hs = qs; a.n_inter = N;
   a.ldx = K * (N / group_rows);
   a.group_rows = group_rows;
-  if (fp4_out) launch_gemm_fp8<128, 128, 64, 64, 3, kEpiActQuantFp4>(a, N / 128, st);
-  else launch_gemm_fp8<128, 128, 64, 64, 3, kEpiActQuant>(a, N / 128, st);
+  if (M <= 256) {
+    a.tile0[1] = N / 64;
+    if (fp4_out) launch_gemm_fp8<64, 64, 32, 32, 3, kEpiActQuantFp4>(a, N / 64, st);
+    else launch_gemm_fp8<64, 64, 32, 32, 3, kEpiActQuant>(a, N / 64, st);
+  } else if (fp4_out) {
+    launch_gemm_fp8<128, 128, 64, 64, 3, kEpiActQuantFp4>(a, N / 128, st);
+  } else {
+    launch_gemm_fp8<128, 128, 64, 64, 3, kEpiActQuant>(a, N / 128, st);
+  }
 }
 
 void gemm_woa_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, int group_rows,
@@ -2355,7 +2385,7 @@ void gemm_fp8w_f32_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint
                      cudaStream_t st) {
   if (M < 1 || K % 64 || N % 64) die("gemm_fp8w_f32_p: M=%d N=%d K=%d", M, N, K);
   G16Args a{x, K, M, K, W, S, N, N, y, nullptr, nullptr, nullptr};
-  // one M tile of 128 rows: W read once
+  if (N == 384 && M <= 256) return launch_gemm16<32, 32, 32, 16, 4, true>(a, st);
   launch_gemm16<128, 64, 64, 32, 3, true>(a, st);
 }
 
@@ -2547,9 +2577,15 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
   }
   if (cfg.phases & 2) {
     const cudaStream_t s2 = fork ? cfg.side : st;
-    gemm_fp8_swiglu_p(xq, xs, M, w.sh_w1, w.sh_s1, w.sh_w3, w.sh_s3, kInterP, kDimP, b.shq, b.shs, s2);
-    const Fp8Seg sh2{w.sh_w2, w.sh_s2, b.shout, kDimP};
-    gemm_fp8_p(b.shq, b.shs, M, &sh2, 1, kInterP, s2);
+    if (cfg.sh_xq4 && w.sh_w1_4 && w.sh_w3_4 && w.sh_w2_4) {
+      gemm_mxf4_swiglu_p(cfg.sh_xq4, cfg.sh_xs4, M, w.sh_w1_4, w.sh_s1_4, w.sh_w3_4, w.sh_s3_4, kInterP, kDimP, b.shq,
+                         b.shs, s2);
+      gemm_mxf4_k64_p(b.shq, b.shs, M, w.sh_w2_4, w.sh_s2_4, kDimP, kInterP, b.shout, s2);
+    } else {
+      gemm_fp8_swiglu_p(xq, xs, M, w.sh_w1, w.sh_s1, w.sh_w3, w.sh_s3, kInterP, kDimP, b.shq, b.shs, s2);
+      const Fp8Seg sh2{w.sh_w2, w.sh_s2, b.shout, kDimP};
+      gemm_fp8_p(b.shq, b.shs, M, &sh2, 1, kInterP, s2);
+    }
     if (fork) CUDA_CHECK(cudaEventRecord(ev[1], cfg.side));
   }
   if (cfg.phases & 1) {
@@ -2563,15 +2599,22 @@ void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, co
   const bool h = l2 != 0;
   // the routed scales from their code when the weights carry it (k_moe_down_g, a tuning, reads them raw)
   const bool cs13 = w.c1.code && w.c3.code, cs2 = w.c2.code != nullptr;
+  static const int pf_up_ku = std::getenv("DSGB10_PF_UP_KU") ? std::atoi(std::getenv("DSGB10_PF_UP_KU")) : 4;
   if (cfg.phases & 4) {
-    if (cfg.fp4_act)
-      launch_pdl(cs13 ? (h ? k_moe_up_p_fp4<4, true, true> : k_moe_up_p_fp4<4, false, true>)
-                      : (h ? k_moe_up_p_fp4<4, true> : k_moe_up_p_fp4<4, false>),
-                 dim3(kInterP / 64, maxt), dim3(128), 0, st, true, a);
-    else
+    if (cfg.fp4_act) {
+      if (pf_up_ku == 2)
+        launch_pdl(cs13 ? (h ? k_moe_up_p_fp4<2, true, true> : k_moe_up_p_fp4<2, false, true>)
+                        : (h ? k_moe_up_p_fp4<2, true> : k_moe_up_p_fp4<2, false>),
+                   dim3(kInterP / 64, maxt), dim3(128), 0, st, true, a);
+      else
+        launch_pdl(cs13 ? (h ? k_moe_up_p_fp4<4, true, true> : k_moe_up_p_fp4<4, false, true>)
+                        : (h ? k_moe_up_p_fp4<4, true> : k_moe_up_p_fp4<4, false>),
+                   dim3(kInterP / 64, maxt), dim3(128), 0, st, true, a);
+    } else {
       launch_pdl(cs13 ? (h ? k_moe_up_p<4, true, true> : k_moe_up_p<4, false, true>)
                       : (h ? k_moe_up_p<4, true> : k_moe_up_p<4, false>),
                  dim3(kInterP / 64, maxt), dim3(128), 0, st, true, a);
+    }
   }
   if (fork) CUDA_CHECK(cudaStreamWaitEvent(st, ev[1], 0));
   if (cfg.phases & 8) {  // with the combine fused, after the shared expert (above)

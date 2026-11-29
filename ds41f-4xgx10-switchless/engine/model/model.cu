@@ -291,13 +291,23 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   os = dalloc<uint8_t>((size_t)R * kOPart / 32);
   if (const char* e = getenv("DSGB10_DEC_FP4")) dec_fp4 = atoi(e);
   if (const char* e = getenv("DSGB10_DEC_GATE")) dec_gate = atoi(e);
+  if (const char* e = getenv("DSGB10_WIDE_FP4")) wide_fp4 = atoi(e);
   if (rank == 0 && dec_gate) std::printf("model: rank 0: DSGB10_DEC_GATE=%d (L2..L%d)\n", dec_gate, kLayers - 2);
   if (rank == 0 && dec_fp4)
     std::printf("model: rank 0: DSGB10_DEC_FP4=%d (sh=%d wob=%d woa=%d wqb=%d)\n", dec_fp4, (dec_fp4 & 1) != 0,
                 (dec_fp4 & 2) != 0, (dec_fp4 & 4) != 0, (dec_fp4 & 8) != 0);
-  if (dec_fp4 & 4) {
-    o8q = dalloc<uint8_t>((size_t)dsk::kLowRows * kQ);
-    o8s = dalloc<uint8_t>((size_t)dsk::kLowRows * (kQ / 32));
+  if (rank == 0 && wide_fp4)
+    std::printf("model: rank 0: DSGB10_WIDE_FP4=%d (wqb=%d wob=%d gate=%d sh=%d woa4=%d)\n", wide_fp4,
+                (wide_fp4 & 1) != 0, (wide_fp4 & 2) != 0, (wide_fp4 & 4) != 0, (wide_fp4 & 8) != 0,
+                (wide_fp4 & 16) != 0);
+  if ((dec_fp4 & 4) || (wide_fp4 & (2 | 16))) {
+    const size_t o8r = (wide_fp4 & (2 | 16)) ? (size_t)R : (size_t)dsk::kLowRows;
+    o8q = dalloc<uint8_t>(o8r * kQ);
+    o8s = dalloc<uint8_t>(o8r * (kQ / 32));
+  }
+  if (wide_fp4 & 8) {
+    y4q = dalloc<uint8_t>((size_t)R * (kDim / 2));
+    y4s = dalloc<uint8_t>((size_t)R * (kDim / 32));
   }
   pack = dalloc<uint8_t>(ops::attn_pack_bytes(R, 2));
   // the index scans' key buffers: one group of kDecodeRows rows (wide64 steps run the indexer in groups)
@@ -847,6 +857,15 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
       dsk::gemv_fp8_multi(oq + (size_t)r0 * kQLora, os + (size_t)r0 * (kQLora / 32), std::min(kDecodeRows, R - r0), g,
                           idx_src(L) ? 2 : 1, kQLora, c8k, st);
     }
+  } else if (wide && (wide_fp4 & 1) && w.wqb_4) {
+    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, idx_src(L) ? oq : nullptr, idx_src(L) ? os : nullptr, st,
+                 norm_nt(c8k, R));
+    if (idx_src(L)) {
+      const dsk::Fp8Seg iseg{w.ix_wqb, w.ix_sqb, iqpre, kIdxQ};
+      dsk::gemm_fp8_p(oq, os, R, &iseg, 1, kQLora, st);
+    }
+    dsk::quant_mxf4_perm_p(o, R, kQLora, oq, os, st);
+    dsk::gemm_mxf4_k64_p(oq, os, R, w.wqb_4, w.sqb_4, kQ, kQLora, q, st);
   } else if (wide) {
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));
     dsk::gemm_fp8_p(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, st);
@@ -892,6 +911,14 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     for (int r0 = 0; r0 < R; r0 += kDecodeRows)
       dsk::gemv_fp8(oq + (size_t)r0 * kOPart, os + (size_t)r0 * (kOPart / 32), std::min(kDecodeRows, R - r0), w.wob, w.sob,
                     kDim, kOPart, part + (size_t)r0 * kDim, c8, st);
+  } else if (wide && (wide_fp4 & 16) && w.woa_4 && w.wob_4) {
+    dsk::quant_mxf4_perm_p(o, R, kQ, o8q, o8s, st);
+    dsk::gemm_mxf4_woa_p(o8q, o8s, R, w.woa_4, w.soa_4, kOPart, kWoaK, kOGroupRows, oq, os, st);
+    dsk::gemm_mxf4_k64_p(oq, os, R, w.wob_4, w.sob_4, kDim, kOPart, part, st);
+  } else if (wide && (wide_fp4 & 2) && w.wob_4) {
+    dsk::act_quant(o, R, kQ, o8q, o8s, st);
+    dsk::gemm_woa_fp8_p(o8q, o8s, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, oq, os, st, true);
+    dsk::gemm_mxf4_k64_p(oq, os, R, w.wob_4, w.sob_4, kDim, kOPart, part, st);
   } else if (wide) {
     dsk::gemm_woa_p(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, oq, os, st);
     const dsk::Fp8Seg bseg{w.wob, w.sob, part, kDim};
@@ -938,7 +965,12 @@ void Model::Impl::l2pf(int win, int L, int R) {
   auto s8 = [](int N, int K) { return (size_t)((N + 31) / 32) * (K / 32); };  // an f8 tensor's scales
   const size_t ix = idx_src(L) ? (size_t)kIdxQ * kQLora : 0;
   const bool fp4_lo = R <= dsk::kLowRows && dec_fp4 != 0;
-  const bool qb4 = fp4_lo && w.wqb_4, oa4 = fp4_lo && w.woa_4, ob4 = fp4_lo && w.wob_4, sh4 = fp4_lo && w.moe.sh_w1_4;
+  const bool fp4_w = R > kDecodeRows && wide_fp4 != 0;
+  const bool qb4 = (fp4_lo || (fp4_w && (wide_fp4 & 1))) && w.wqb_4;
+  const bool oa4 = (fp4_lo || (fp4_w && (wide_fp4 & 16))) && w.woa_4;
+  const bool ob4 = (fp4_lo || (fp4_w && (wide_fp4 & (2 | 16)))) && w.wob_4;
+  const bool sh4 = (fp4_lo || (fp4_w && (wide_fp4 & 8))) && w.moe.sh_w1_4;
+  const bool g8 = ((R <= dsk::kLowRows) || (fp4_w && (wide_fp4 & 4))) && w.gate_8;
   const dsk::L2pfTarget t[dsk::kL2pfTargets] = {
       {{w.wqa, w.sqa, w.wkv, w.skv},
        {(size_t)kQaPart * kDim, s8(kQaPart, kDim), (size_t)kKvPart * kDim, s8(kKvPart, kDim)}},
@@ -949,9 +981,9 @@ void Model::Impl::l2pf(int win, int L, int R) {
        {oa4 ? (size_t)kOPart * kWoaK / 2 : (size_t)kOPart * kWoaK, oa4 ? (size_t)kOPart * kWoaK / 32 : s8(kOPart, kWoaK)}},
       {{ob4 ? w.wob_4 : w.wob, ob4 ? w.sob_4 : w.sob},
        {ob4 ? (size_t)kDim * kOPart / 2 : (size_t)kDim * kOPart, ob4 ? (size_t)kDim * kOPart / 32 : s8(kDim, kOPart)}},
-      {{(R <= dsk::kLowRows && w.gate_8) ? w.gate_8 : w.gate, (R <= dsk::kLowRows && w.gate_8) ? w.gate_8s : nullptr},
-       {(R <= dsk::kLowRows && w.gate_8) ? (size_t)kExperts * kDim : (size_t)kExperts * kDim * 2,
-        (R <= dsk::kLowRows && w.gate_8) ? (size_t)(kExperts / 32) * (kDim / 32) : 0}},
+      {{g8 ? w.gate_8 : w.gate, g8 ? w.gate_8s : nullptr},
+       {g8 ? (size_t)kExperts * kDim : (size_t)kExperts * kDim * 2,
+        g8 ? (size_t)(kExperts / 32) * (kDim / 32) : 0}},
       // the shared expert (FP8 or MXFP4 when DSGB10_DEC_FP4 bit 1 is set)
       {{sh4 ? w.moe.sh_w1_4 : w.moe.sh_w1, sh4 ? w.moe.sh_s1_4 : w.moe.sh_s1,
         sh4 ? w.moe.sh_w3_4 : w.moe.sh_w3, sh4 ? w.moe.sh_s3_4 : w.moe.sh_s3},
@@ -993,6 +1025,11 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
     fork(sb);
     dsk::MoePCfg sh;
     sh.phases = 2;
+    if ((wide_fp4 & 8) && w.moe.sh_w1_4 && w.moe.sh_w3_4 && w.moe.sh_w2_4) {
+      dsk::quant_mxf4_perm_p(y, R, kDim, y4q, y4s, sb);
+      sh.sh_xq4 = y4q;
+      sh.sh_xs4 = y4s;
+    }
     dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, sb, sh);
   };
   if (lx & 4) {  // exact: the fused gate of a step of at most 8 rows, in two groups
@@ -1012,7 +1049,10 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   } else if (wide) {  // wide64: the gate as a GEMM, then router_topk and the grouped prefill MoE (one read of the union)
     dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(cgate, R));
     if (wsh) shared_side();
-    dsk::gemm_bf16_p(y, R, w.gate, kExperts, kDim, gl, st);
+    if ((wide_fp4 & 4) && w.gate_8)
+      dsk::gemm_fp8w_f32_p(y, R, w.gate_8, w.gate_8s, kExperts, kDim, gl, st);
+    else
+      dsk::gemm_bf16_p(y, R, w.gate, kExperts, kDim, gl, st);
   } else if (R > dsk::kLowRows && unfused16()) {  // night: the gate on the normed rows (y is free after the attention)
     dsk::rmsnorm(yraw, w.ffn_norm, R, kDim, kNormEps, y, yq, ys, st, norm_nt(cgate, R));
     dsk::gemv_bf16(y, R, w.gate, kExperts, kDim, gl, nullptr, cgate, false, st);
