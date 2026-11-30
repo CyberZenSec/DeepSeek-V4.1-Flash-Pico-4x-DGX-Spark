@@ -107,7 +107,7 @@ __device__ __forceinline__ int bin_of(float m, float l) {
 // blocks (a kernel that waits must have every block resident), block g taking rows g, g + 16, .. in turn, each row
 // by the same arithmetic.
 template <int RB>
-constexpr int sample_grid() { return RB < 16 ? RB : 16; }
+constexpr int sample_grid() { return RB <= 16 ? RB : (RB % 32 == 0 ? 32 : 16); }
 constexpr int kRepRing = 2048;
 __device__ int32_t g_rep_tok[kRepRing];
 __device__ int32_t g_rep_pos[kRepRing];

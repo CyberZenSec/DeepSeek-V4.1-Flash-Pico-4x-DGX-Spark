@@ -33,8 +33,9 @@ __global__ void k_route_copy(const int* ridx, const ops::StepIn* in, int L, Rout
   RouteRec& rr = ring[in->step % kRouteRing];
   const int R = in->rows < kMaxRows ? in->rows : kMaxRows;
   for (int i = threadIdx.x; i < R * kTopK; i += blockDim.x) rr.e[L][i / kTopK][i % kTopK] = (int16_t)ridx[i];
-  if (L == 0 && threadIdx.x < kMaxRows) {
-    rr.slot[threadIdx.x] = in->slot[threadIdx.x], rr.pos[threadIdx.x] = in->pos[threadIdx.x];
+  if (L == 0) {
+    for (int i = threadIdx.x; i < kMaxRows; i += blockDim.x)
+      rr.slot[i] = in->slot[i], rr.pos[i] = in->pos[i];
     if (threadIdx.x == 0) rr.R = R, rr.step = in->step;
   }
 }
@@ -1121,7 +1122,8 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   l2pf(1, L + 1, R);
   join(sa);  // the mixes
   // the experts' partial sums all-reduced, hc_post into the next block's input, and its collapse
-  if (wide_ar() && R >= ar_bulk_min(0)) {  // bulk all-reduce + the separate kernels (same bits)
+  const bool ffn_bulk = (wide_ar() && R >= ar_bulk_min(0)) || ((size_t)R * kDim * 4 + (size_t)R * ops::kMixStride * 4 > ch.cap);
+  if (ffn_bulk) {  // bulk all-reduce + the separate kernels (same bits)
     if (wide_ar2()) {
       comm::allreduce_bulk_f32_bf16(ch, ymoe, sub, (size_t)R * kDim, st);
     } else {
@@ -1594,9 +1596,10 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
   if (cert_cap) cert_head(R);  // stack4: a certified body of the one-session spec graph
   else if (R > kDecodeRows && headg) {
     static const bool headpre = getenv("DSGB10_HEADG") && atoi(getenv("DSGB10_HEADG")) >= 2;
-    // gemv_bf16_norm_rows supports up to 64 rows per call (G=2..4); chunk 65..128 in two calls
-    for (int r0 = 0; r0 < R; r0 += 64) {
-      const int m = std::min(64, R - r0);
+    // gemv_bf16_norm_rows supports up to 256 rows per call with prenorm (G=2..16), 64 without
+    const int hchunk = (headpre && !dumps) ? 256 : 64;
+    for (int r0 = 0; r0 < R; r0 += hchunk) {
+      const int m = std::min(hchunk, R - r0);
       const bf16* hin = yraw + (size_t)r0 * kDim;
       float* lo = logits + (size_t)r0 * kVocabPart;
       bf16* hp = headpre && !dumps ? hfin + (size_t)r0 * kDim : nullptr;

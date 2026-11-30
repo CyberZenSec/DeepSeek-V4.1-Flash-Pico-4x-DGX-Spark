@@ -605,9 +605,13 @@ class RingComm final : public dspark::Comm {
   }
   void all_reduce(const void* src, bool f32, uint16_t* dst, size_t n, cudaStream_t s) override {
     if (n > (size_t)dspark::kWideRows * dspark::kDim) die("spec: all_reduce of %zu", n);
+    static const bool war = getenv("DSGB10_WIDE_AR") && atoi(getenv("DSGB10_WIDE_AR")) != 0;
     if (!f32) {
-      comm::allreduce_bf16(ch_, static_cast<const bf16*>(src), reinterpret_cast<bf16*>(dst), n, s);
-    } else if (n * 4 > ch_.cap) {
+      if (n * 2 > ch_.cap || (war && n >= (size_t)32 * dspark::kDim))
+        comm::allreduce_bulk_bf16(ch_, static_cast<const bf16*>(src), reinterpret_cast<bf16*>(dst), n, s);
+      else
+        comm::allreduce_bf16(ch_, static_cast<const bf16*>(src), reinterpret_cast<bf16*>(dst), n, s);
+    } else if (n * 4 > ch_.cap || (war && n >= (size_t)32 * dspark::kDim)) {
       comm::allreduce_bulk_f32_bf16(ch_, static_cast<const float*>(src), reinterpret_cast<bf16*>(dst), n, s);
     } else {
       comm::allreduce_f32(ch_, static_cast<const float*>(src), f32_, n, s);
