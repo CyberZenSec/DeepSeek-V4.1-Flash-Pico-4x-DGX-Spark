@@ -31,7 +31,7 @@
 | **Draft Depth** | `DSGB10_DRAFT_MAX` / `DRAFT_DYN` | `7` / `3` | `7` / `5` | Speculative tree depth & dynamic cutoff |
 | **Relaxed Spec** | `DSGB10_RELAX_P` / `THRESH` / `MAXT` / `TGAP` | `0.005` / `0.05` / `0.25` / `1.8` | unset | High-probability relaxed draft acceptance under `CERT=1` |
 | **Anti-Repetition** | `DSGB10_RELAX_NOREP` | `2048` | unset | Device-side 2048-tok trigram + 32-tok bigram guard (`0.00%` 8K loop) |
-| **Solo MoE Prune** | `DSGB10_MOE_PRUNE` | `0.14,4,1.0,1,0` | unset | Row 0 protected (`0.14,4`); draft rows keep shared experts + top-1 singleton |
+| **Solo MoE Prune** | `DSGB10_MOE_PRUNE` / `DSML_EXACT` | `0.14,4,1.0,1,0` / `1` *(default)* | unset / `1` | Row 0 protected (`0.14,4`); draft rows keep shared experts + top-1 singleton; `DSML_EXACT=1` automatically upgrades DSML tool-call blocks (`tok 128825`) to exact `kTopK=6` MoE + exact sampling (`0/764` BFCL v3 leaks, zero non-tool slowdown) |
 | **Wide Batch OEA** | `DSGB10_OEA` / `MOE_PRUNE_WIDE` | `1,24,9` / `0.0,2,1` | unset | Compact `k0=1` core with `top-24` pool and guaranteed `min-2` experts/tok |
 | **Drafter Weights** | `--draft-weights` | optional | optional | 100% lossless external self-distilled `.mtp.dsw` (`DRAFT_WEIGHTS_TEMPLATE`) |
 

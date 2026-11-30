@@ -209,7 +209,7 @@ All numbers below were measured on a 4× NVIDIA DGX Spark cluster running `PROFI
 | **HumanEval (full 164, `t=0`, OFF)** | **95.7%** (`157/164` @ **`541.5 tok/s`**, verified 3/3 consecutive runs) |
 | **RULER (`16K–256K`)** | **20/20 (100%)** Multi-Needle · **5/5 (100%)** QA · **13/15** near-AGG (**88.9%** @ 32K & 64K) |
 | **Exact KL & Perplexity vs Strictly Lossless** | **Bit-identical to Waves 5–7A:** Prefill 1st-tok KL **`0.0241 nats`** · Matched-prefix decode KL **`0.1800 nats`** · PPL **`1.6310`** vs `1.1184` |
-| **Structured JSON & Tool Calling (`short` & `long`, ON/OFF)** | **100% Tools** (`8/8`) · **91.7% JSON** (`11/12`: `3/3` in `off_long`, `on_short`, `on_long`) |
+| **Structured JSON & Tool Calling (BFCL v3 & OpenAI Diagnostics)** | **BFCL v3 (764 calls across `c=1` T=0/0.26 & `c=16` OFF/ON, `bd141de`):** **`0 / 764` leaked DSML · `0 / 764` invalid JSON** (`81.7–82.2%` `c=1` / `83.8%` `c=16` OFF / `84.3%` `c=16` ON) · **OpenAI/Agentic Diagnostics:** **`60 / 60 (100%)`** incl. `tool_choice` (`none`/`required`/named), `parallel_tool_calls: false`, `response_format` (`json_object`/`json_schema`), multi-turn & streaming · Full-bench **100% Tools** (`8/8`) · **91.7% JSON** (`11/12`) |
 | **Spot Checks & 4K–8K+ Degeneration (`NOREP=2048`)** | **5/6** Spot OFF & **6/6** Spot ON · **4K Long-Out PASS** OFF (`270.2 tok/s`, `rep16=0.0047`) & ON (`237.5 tok/s`, `rep16=0.0077`) · **4× Concurrent 8K** `4/4 PASS` (`0.03%–4.82%` 8-gram dup, `max_consec_line=1`, `283.8 agg tok/s`) |
 
 ---
@@ -237,7 +237,7 @@ All numbers below were measured on a 4× NVIDIA DGX Spark cluster running `PROFI
 | `training/` | 4-Spark parallel FP8-STE DSpark drafter self-distillation & CF_MLP recalibration scripts |
 | `bench/`, `results/` | 5-section local benchmark harness, GPU LM-head KL evaluator, and verified results |
 | `docs/` | [PATCHES.md](docs/PATCHES.md) (`spark-max` commits), [HAIRPIN.md](docs/HAIRPIN.md), [TUNING.md](docs/TUNING.md), [UPSTREAM_PICO_README.md](docs/UPSTREAM_PICO_README.md) |
-| `ds41f-4xgx10-switchless/` | Full Pico v2 C++/CUDA/Rust engine with all 23 `spark-max` commits (Waves 1–7B) baked in |
+| `ds41f-4xgx10-switchless/` | Full Pico v2 C++/CUDA/Rust engine with all 24 `spark-max` commits (Waves 1–7C) baked in |
 
 ---
 

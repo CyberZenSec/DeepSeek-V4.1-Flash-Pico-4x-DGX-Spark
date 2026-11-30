@@ -161,7 +161,10 @@ Measured directly from the GPU LM head (`DSGB10_STEP_LOG` + `DSGB10_FORCE_NTOP=2
 
 ### 5D. Structured Output, Tool Calling, Spot Checks & 4K–8K+ Degeneration
 
-- **Structured JSON & Tool Calling (`short` & `long`, Thinking OFF & ON):** **100% Tools** (`8/8`); **91.7% JSON** (`11/12`: `3/3` in `off_long`, `on_short`, `on_long`; `2/3` in `off_short`).
+- **Structured JSON & Tool Calling (`short` & `long`, Thinking OFF & ON) + Wave 7C (`bd141de`) BFCL v3 Verification:**
+  - Full-suite cells: **100% Tools** (`8/8`); **91.7% JSON** (`11/12`: `3/3` in `off_long`, `on_short`, `on_long`; `2/3` in `off_short`).
+  - Wave 7C (`bd141de`) **BFCL v3 (191 cases × 4 modes = 764 calls):** **`0 / 764` leaked DSML, `0 / 764` invalid JSON, `0 / 764` HTTP errors** (`c=1 T=0.0` `81.7%` [up from `77.0%` / `7` leaks], `c=1 T=0.26` `82.2%` [up from `78.0%` / `10` leaks], `c=16` OFF `83.8%`, `c=16` ON `84.3%` [`multiple` `92%`]).
+  - Wave 7C **OpenAI/Agentic 12×5 diagnostic (`tool_choice` none/required/named, `response_format`, parallel, multi-turn, HTML/XML payloads, streaming & non-streaming, OFF/ON, `T=0` & `T=1`):** **`60 / 60 (100%)`** pass with zero `bench.py` non-tool decode regression (`174.9 prose / 245.5 code / 209.3 agentic / 284.1 json tok/s`).
 - **Spot Checks:** **5/6 OFF** & **6/6 ON**.
 - **4K–8K+ Anti-Degeneration (`DSGB10_RELAX_NOREP=2048`):**
   - 4K Long-Out OFF: **PASS** (`4,096 tok` @ **`270.2 tok/s`**, `rep16 = 0.0047`).
