@@ -35,6 +35,7 @@
 #include "kernels/prefill_attn.h"
 #include "dspark/dspark.h"
 #include "model/nvtx.h"
+#include "model/spec.h"
 #include "model/state.h"
 
 namespace model {
@@ -126,6 +127,13 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.lin_sc = dalloc<uint8_t>((size_t)(M + 127) * kHead / 32);
   p.tok = dalloc<int>(M);
   p.pos = dalloc<int>(M);
+  p.seg_base = dalloc<int>(M4);
+  p.slot_d = dalloc<int>(M4);
+  p.acc_pos_d = dalloc<int>(M4);
+  p.acc_slot_d = dalloc<int>(M4);
+  p.pb_last_d = dalloc<int>(ops::kMaxSess);
+  p.pb_owner_d = dalloc<int>(ops::kMaxSess);
+  p.pb_meta_h = halloc<int>(5 * M4 + 2 * ops::kMaxSess);
   p.ridx = dalloc<int>((size_t)M4 * kTopK);
   p.counters = dalloc<int>(Q);
   p.topk_mine = dalloc<int>((size_t)Q * kIdxTopk);
@@ -1045,6 +1053,317 @@ uint64_t Model::Impl::prefill(int a, int M, const Sampling* sp, int handle, cons
   return n;
 }
 
+
+// ---- Wave 7B-1: packed multi-session prefill -------------------------------------------------------
+namespace {
+__global__ void k_gather_last_rows(const __nv_bfloat16* yraw, int r0, int n, const int* last_row, int N,
+                                   __nv_bfloat16* dst) {
+  const int k = blockIdx.x;
+  if (k >= N) return;
+  const int gr = last_row[k];
+  if (gr < r0 || gr >= r0 + n) return;
+  const uint4* src = reinterpret_cast<const uint4*>(yraw + (size_t)(gr - r0) * kDim);
+  uint4* out = reinterpret_cast<uint4*>(dst + (size_t)k * kDim);
+  constexpr int n4 = kDim * 2 / 16;
+  for (int i = threadIdx.x; i < n4; i += blockDim.x) out[i] = src[i];
+}
+
+__global__ void k_pick_owner_rows(const __nv_bfloat16* gath, const int* owner, int N, __nv_bfloat16* dst) {
+  const int k = blockIdx.x;
+  if (k >= N) return;
+  const int own = owner[k];
+  const uint4* src = reinterpret_cast<const uint4*>(gath + ((size_t)own * N + k) * kDim);
+  uint4* out = reinterpret_cast<uint4*>(dst + (size_t)k * kDim);
+  constexpr int n4 = kDim * 2 / 16;
+  for (int i = threadIdx.x; i < n4; i += blockDim.x) out[i] = src[i];
+}
+}  // namespace
+
+void Model::Impl::prefill_engram_batch(int N, const int* off, const int* lens, const int32_t* tokens, int M, int set) {
+  Prefill& p = *pf;
+  p.e_pos0[set] = -1, p.e_n[set] = 0;
+  if (!store) return;
+  for (int i = 2 * set; i < 2 * set + 2; ++i)
+    while (__atomic_load_n(&p.e_done[i], __ATOMIC_ACQUIRE) < p.e_wait[i]) {
+    }
+  p.ids[set].resize((size_t)M * 2 * kEngramCols);
+  for (int k = 0; k < N; ++k)
+    engram::hash_positions(*emap, tokens + off[k], nullptr, 0, lens[k],
+                           p.ids[set].data() + (size_t)off[k] * 2 * kEngramCols);
+  for (int e = 0; e < 2; ++e) {
+    engram::CellMap cm;
+    cm.build(store->split(), e, p.ids[set].data(), M);
+    cm.offsets(p.e_off[set][e]);
+    p.e_seg[set][e] = cm.seg_bytes();
+    engram::Request rq;
+    rq.layer = e;
+    rq.ids = p.ids[set].data();
+    rq.n_pos = M;
+    rq.out = p.e_send[set][e];
+    rq.done = reinterpret_cast<std::atomic<uint64_t>*>(&p.e_done[2 * set + e]);
+    rq.seq = p.e_wait[2 * set + e] = ++e_seq;
+    store->submit(rq);
+  }
+}
+
+void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const int* lens, const int* slots) {
+  NVTX_RANGE("attn_pb L%02d", L);
+  Prefill& p = *pf;
+  const LayerW& w = lw[L];
+  const PLayer& g = p.pl[L];
+  const int Q = p.rq, r0 = p.r0, n = p.n;
+  const int ncomp = kv_src(L) ? (ratio_of(L) > 1 ? 2 : 1) : 0;
+  if (n > 0) {
+    const dsk::Fp8Seg seg[2] = {{g.wqa, g.sqa, p.qa + (size_t)r0 * kQLora, kQLora},
+                                {g.wkv, g.skv, p.kvx + (size_t)r0 * kHead, kHead}};
+    dsk::gemm_fp8_p(p.yq + (size_t)r0 * kDim, p.ys + (size_t)r0 * (kDim / 32), n, seg, 2, kDim, st);
+    if (ncomp) {
+      dsk::gemm_bf16_p(p.y, n, g.ckv, kHead, kDim, p.ckvf + (size_t)r0 * kHead, st);
+      if (ncomp > 1) dsk::gemm_bf16_p(p.y, n, g.cgate, kHead, kDim, p.cscf + (size_t)r0 * kHead, st);
+      else ops::round_bf16(p.ckvf + (size_t)r0 * kHead, (size_t)n * kHead, st);
+    }
+  }
+  const float2* tab = L < 2 ? rope_plain : rope_yarn;
+  const attn::Window lin_win{p.lin_kv, p.lin_sc, -1, 0};
+  attn::Window ring_win{ring_kv0[L], ring_sc0[L]};
+  if (nunits > 1) ring_win.slot = p.slot_d, ring_win.kv_stride = kRingKvBytes, ring_win.sc_stride = kRingScBytes;
+  auto emit_comp = [&] {
+    if (!ncomp) return;
+    const attn::CompressorWeights cw{ratio_of(L), nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
+    const int kslot = kv_slot(L);
+    for (int k = 0; k < N; ++k) {
+      const KvSrc kk = kvs0[kslot].at(unit_of[slots[k]]);
+      attn::compressor_emit(p.ckvf + (size_t)off[k] * kHead, p.cscf + (size_t)off[k] * kHead, p.pos + off[k],
+                            lens[k], cw, attn::CompressorCarry{kk.carry_kv, kk.carry_sc}, rope_yarn,
+                            kk.compressed(), kk.keys(), nullptr, 0, st);
+    }
+  };
+  if (p.dp_attn && L < 20) {
+    cs_after(p, st, 0);
+    const comm::AgSeg ag[3] = {{p.kvx + (size_t)r0 * kHead, p.kvx, (size_t)Q * kHead * 2},
+                               {p.ckvf + (size_t)r0 * kHead, p.ckvf, (size_t)Q * kHead * 4},
+                               {p.cscf + (size_t)r0 * kHead, p.cscf, (size_t)Q * kHead * 4}};
+    comm::allgather_multi(ch, ag, 1 + ncomp, p.cs, kRsBlocks);
+    if (n > 0) {
+      attn::q_norm(U(p.qa + (size_t)r0 * kQLora), U(w.q_norm), U(p.qr), n, st);
+      if (g.wqb_4) {
+        dsk::quant_mxf4_perm_p(p.qr, n, kQLora, p.qq, p.qs, st);
+        dsk::gemm_mxf4_k64_p(p.qq, p.qs, n, g.wqb_4, g.sqb_4, kRanks * kQ, kQLora, p.q, st);
+      } else {
+        dsk::act_quant(p.qr, n, kQLora, p.qq, p.qs, st);
+        const dsk::Fp8Seg qseg{g.wqb, g.sqb, p.q, kRanks * kQ};
+        dsk::gemm_fp8_p(p.qq, p.qs, n, &qseg, 1, kQLora, st);
+      }
+    }
+    rs_join(p, st);
+    attn::kv_write_packed(U(p.kvx), U(w.kv_norm), p.pos, tab, p.lin_kv, p.lin_sc, ring_win, M, st);
+    emit_comp();
+    if (n > 0) {
+      if (p.dp_attn32)
+        dsk::sparse_attn_dp32_p(U(p.q), p.pos + r0, n, tab, lin_win, attn::Compressed{}, nullptr, 0, g.sink, U(p.o),
+                                st, 0, p.woa_fp8, p.seg_base + r0);
+      else
+        dsk::sparse_attn_dp_p(U(p.q), p.pos + r0, n, tab, lin_win, attn::Compressed{}, nullptr, 0, g.sink, U(p.o),
+                              st, 0, p.seg_base + r0);
+    }
+    if (n > 0) {
+      if (p.woa_fp8) {
+        const uint8_t* oq = reinterpret_cast<const uint8_t*>(p.o);
+        const uint8_t* os = oq + (size_t)n * (kRanks * kQ);
+        dsk::gemm_woa_fp8_p(oq, os, n, g.woa, g.soa, kRanks * kOPart, kWoaK, kOGroupRows, p.oq, p.os, st,
+                            g.wob_4 != nullptr);
+      } else {
+        dsk::gemm_woa_p(p.o, n, g.woa, g.soa, kRanks * kOPart, kWoaK, kOGroupRows, nullptr, p.oq, p.os, st);
+      }
+      if (g.wob_4) {
+        dsk::gemm_mxf4_k64_p(p.oq, p.os, n, g.wob_4, g.sob_4, kDim, kRanks * kOPart, p.sub, st);
+      } else {
+        const dsk::Fp8Seg wob_seg{g.wob_all, g.sob_all, p.sub, kDim};
+        dsk::gemm_fp8_p(p.oq, p.os, n, &wob_seg, 1, kRanks * kOPart, st);
+      }
+      boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
+    }
+    return;
+  }
+  const comm::AgSeg ag[4] = {{p.qa + (size_t)r0 * kQLora, p.qa, (size_t)Q * kQLora * 2},
+                             {p.kvx + (size_t)r0 * kHead, p.kvx, (size_t)Q * kHead * 2},
+                             {p.ckvf + (size_t)r0 * kHead, p.ckvf, (size_t)Q * kHead * 4},
+                             {p.cscf + (size_t)r0 * kHead, p.cscf, (size_t)Q * kHead * 4}};
+  comm::allgather_multi(ch, ag, 2 + ncomp, st);
+  attn::kv_write_packed(U(p.kvx), U(w.kv_norm), p.pos, tab, p.lin_kv, p.lin_sc, ring_win, M, st);
+  emit_comp();
+  attn::q_norm(U(p.qa), U(w.q_norm), U(p.qr), M, st);
+  dsk::act_quant(p.qr, M, kQLora, p.qq, p.qs, st);
+  const dsk::Fp8Seg qseg{w.wqb, w.sqb, p.q, kQ};
+  dsk::gemm_fp8_p(p.qq, p.qs, M, &qseg, 1, kQLora, st);
+  dsk::sparse_attn_p(U(p.q), p.pos, M, tab, lin_win, attn::Compressed{}, nullptr, 0, w.sink, U(p.o), st, 0, p.seg_base);
+  dsk::gemm_woa_p(p.o, M, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, p.oq, p.os, st);
+  cs_after(p, st, 0);
+  const comm::A2aSeg oa[2] = {{p.oq, kOPart, p.oqa, kOPart, kOPart},
+                              {p.os, kOPart / 32, p.osa, kOPart / 32, kOPart / 32}};
+  comm::alltoall_rows(ch, oa, 2, Q, p.cs, kRsBlocks);
+  auto wob = [&](int k, const uint8_t* xq, const uint8_t* xs) {
+    const dsk::Fp8Seg seg{g.wob + (size_t)k * kDim * kOPart, g.sob + (size_t)k * (kDim / 32) * (kOPart / 32),
+                          p.part + (size_t)k * Q * kDim, kDim};
+    dsk::gemm_fp8_p(xq, xs, n, &seg, 1, kOPart, st);
+  };
+  if (n > 0) wob(rank, p.oq + (size_t)r0 * kOPart, p.os + (size_t)r0 * (kOPart / 32));
+  rs_join(p, st);
+  if (n > 0) {
+    for (int k = 0; k < kRanks; ++k)
+      if (k != rank) wob(k, p.oqa + (size_t)k * Q * kOPart, p.osa + (size_t)k * Q * (kOPart / 32));
+    dsk::sum4_bf16_p(p.part, (size_t)Q * kDim, (size_t)n * kDim, p.sub, st);
+    boundary_p(n, p.sub, p.x, p.a_post, p.a_comb, p.a_pre, p.mid, L, 1, p.pm, p.f_post, p.f_comb);
+  }
+}
+
+uint64_t Model::Impl::prefill_batch(int N, const int* slots, const int* lens, const int32_t* tokens,
+                                    const Sampling* sp, bool spec_accept) {
+  NVTX_RANGE("prefill_batch N=%d", N);
+  if (!bound) die("model: prefill_batch before bind");
+  dsk::l2pf_tune_poll();
+  prefill_alloc();
+  Prefill& p = *pf;
+  if (N < 1 || N > ops::kMaxSess) die("model: prefill_batch N=%d", N);
+  if (opt.first_layer != 0 || opt.n_layers != kLayers) die("model: prefill_batch runs the whole model");
+  std::vector<int> off(N + 1, 0);
+  for (int k = 0; k < N; ++k) {
+    if (slots[k] < 0 || slots[k] >= nslots || lens[k] < 1 || lens[k] > attn::kWindow || lens[k] >= slot_ctx_[slots[k]])
+      die("model: prefill_batch entry %d: slot %d len %d", k, slots[k], lens[k]);
+    off[k + 1] = off[k] + lens[k];
+  }
+  const int M = off[N];
+  if (M < 4 || M > p.cap) die("model: prefill_batch M=%d (cap %d)", M, p.cap);
+  drain();
+  dsk::prefill_tune_poll();
+  const int set = 1 - p.e_last;
+  prefill_engram_batch(N, off.data(), lens, tokens, M, set);
+  p.e_last = set;
+
+  const int Q = q_rows(M), r0 = rank * Q, n = std::max(0, std::min(Q, M - r0));
+  p.rq = Q, p.r0 = r0, p.n = n, p.a_cur = 0, p.ced_end = -1;
+  const int M4 = 4 * Q;
+  // Pinned metadata layout: pos[M], seg_base[M], slot[M], acc_pos[M4], acc_slot[M4], last[N], owner[N]
+  int* pos_h = p.pb_meta_h;
+  int* seg_h = pos_h + M;
+  int* slot_h = seg_h + M;
+  int* acc_pos_h = slot_h + M;
+  int* acc_slot_h = acc_pos_h + M4;
+  int* last_h = acc_slot_h + M4;
+  int* owner_h = last_h + N;
+  for (int k = 0; k < N; ++k) {
+    const int u = unit_of[slots[k]];
+    for (int j = 0; j < lens[k]; ++j) {
+      const int gr = off[k] + j;
+      pos_h[gr] = j;
+      seg_h[gr] = off[k];
+      slot_h[gr] = u;
+    }
+    last_h[k] = off[k] + lens[k] - 1;
+    owner_h[k] = last_h[k] / Q;
+  }
+  // Pre-pack accept_wide chunk order: chunks of m_r <= 64 rows per rank -> [chunk][rr=0..3][j=0..m_r-1]
+  int acc_w = 0;
+  for (int off_r = 0; off_r < Q; off_r += 64) {
+    const int m_r = std::min(64, Q - off_r);
+    for (int rr = 0; rr < kRanks; ++rr) {
+      for (int j = 0; j < m_r; ++j) {
+        const int gr = rr * Q + off_r + j;
+        if (gr < M) {
+          acc_pos_h[acc_w] = pos_h[gr];
+          acc_slot_h[acc_w] = slot_h[gr];
+        } else {
+          acc_pos_h[acc_w] = -1;
+          acc_slot_h[acc_w] = 0;
+        }
+        ++acc_w;
+      }
+    }
+  }
+  const int ev_slot = (int)(n_steps % ops::kOutSlots);
+  CUDA_CHECK(cudaEventRecord(ev_beg[ev_slot], st));
+  std::memcpy(p.tok_h, tokens, (size_t)M * 4);
+  CUDA_CHECK(cudaMemcpyAsync(p.tok, p.tok_h, (size_t)M * 4, cudaMemcpyHostToDevice, st));
+  CUDA_CHECK(cudaMemcpyAsync(p.pos, pos_h, (size_t)M * 4, cudaMemcpyHostToDevice, st));
+  CUDA_CHECK(cudaMemcpyAsync(p.seg_base, seg_h, (size_t)M * 4, cudaMemcpyHostToDevice, st));
+  CUDA_CHECK(cudaMemcpyAsync(p.slot_d, slot_h, (size_t)M * 4, cudaMemcpyHostToDevice, st));
+  CUDA_CHECK(cudaMemcpyAsync(p.pb_last_d, last_h, (size_t)N * 4, cudaMemcpyHostToDevice, st));
+  CUDA_CHECK(cudaMemcpyAsync(p.pb_owner_d, owner_h, (size_t)N * 4, cudaMemcpyHostToDevice, st));
+  const bool do_spec = spec_accept && spec && spec->draft && spec->acc_pos && spec->bents >= 2;
+  if (do_spec) {
+    CUDA_CHECK(cudaMemcpyAsync(p.acc_pos_d, acc_pos_h, (size_t)acc_w * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(p.acc_slot_d, acc_slot_h, (size_t)acc_w * 4, cudaMemcpyHostToDevice, st));
+  }
+  if (n > 0) ops::embed(embed, p.tok + r0, n, p.x, p.pm, st);
+  for (int L = 0; L < kLayers; ++L) {
+    bool fresh = L == 0;
+    if (engram_layer(L) && store) {
+      engram_apply_p(L, M, set);
+      fresh = true;
+    }
+    if (fresh && n > 0)
+      boundary_p(n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, L, 0, p.a_pre, p.a_post, p.a_comb);
+    if (do_spec && L >= kSpecLayer0 && n > 0) {
+      for (int i = 0; i < n; i += dspark::kMaxHidden) {
+        const int m = std::min(dspark::kMaxHidden, n - i);
+        dspark::main_hidden(U(p.x) + (size_t)i * kHcDim, m, L - kSpecLayer0,
+                            p.keys + (size_t)i * dspark::kMainK, false, st);
+      }
+    }
+    attention_p_batch(L, M, N, off.data(), lens, slots);
+    ffn_p(L, M);
+  }
+  p.e_pos0[set] = -1;
+  // Populate DSpark KV windows for all N sessions in chunks of <= 256 rows (0 extra VRAM)
+  if (do_spec) {
+    int aoff = 0;
+    for (int off_r = 0; off_r < Q; off_r += 64) {
+      const int m_r = std::min(64, Q - off_r);
+      const comm::AgSeg seg{p.keys + (size_t)off_r * dspark::kMainK, spec->mh,
+                            (size_t)m_r * dspark::kMainK * 2};
+      comm::allgather_multi(ch, &seg, 1, st);
+      spec->draft->accept_wide(spec->mh, kRanks * m_r, p.acc_pos_d + aoff, p.acc_slot_d + aoff, st);
+      aoff += kRanks * m_r;
+    }
+  }
+  // Gather the N final prompt rows of p.yraw into decode yraw[0..N), run single-read coded LM head + sample
+  k_gather_last_rows<<<N, 256, 0, st>>>(p.yraw, r0, n, p.pb_last_d, N, p.part + (size_t)rank * N * kDim);
+  CUDA_CHECK(cudaGetLastError());
+  const comm::AgSeg yseg{p.part + (size_t)rank * N * kDim, p.part, (size_t)N * kDim * 2};
+  comm::allgather_multi(ch, &yseg, 1, st);
+  k_pick_owner_rows<<<N, 256, 0, st>>>(p.part, p.pb_owner_d, N, yraw);
+  CUDA_CHECK(cudaGetLastError());
+
+  const uint64_t n_step = n_steps;
+  if (n_step >= (uint64_t)ops::kInSlots) wait_done(n_step - ops::kInSlots);
+  ops::StepIn& in = in_h[n_step % ops::kInSlots];
+  in = ops::StepIn{};
+  for (int r = 0; r < kMaxRows; ++r) {
+    const int q = std::min(r, N - 1);
+    in.tokens[r] = r < N ? tokens[last_h[r]] : 0;
+    in.pos[r] = lens[q] - 1;
+    in.slot[r] = unit_of[slots[q]];
+    in.sess[r] = q;
+  }
+  for (int k = 0; k < ops::kMaxSess; ++k) { const Sampling& sk = sp[std::min(k, N - 1)]; in.samp[k] = ops::StepSamp{sk.seed, sk.temperature, sk.top_p, sk.top_k, sk.n_top}; }
+  in.rows = N;
+  in.nsess = N;
+  in.step = (uint32_t)n_step;
+  in.sbatch = 0;
+  in.spec = ops::kSpecOff;
+  ops::step_in(in_h, in_ctr, fb, in_d, st);
+  if (N > kDecodeRows)
+    dsk::gemv_bf16_norm_rows(yraw, norm_w, kNormEps, N, head, head_coded, kVocabPart, kDim, logits, chead, st, hfin);
+  else if (head_coded)
+    dsk::gemv_bf16x_norm(yraw, norm_w, kNormEps, N, head, kVocabPart, kDim, logits, nullptr, chead, st);
+  else
+    dsk::gemv_bf16_norm(yraw, norm_w, kNormEps, N, head, kVocabPart, kDim, logits, nullptr, chead, st);
+  ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, nullptr, ops::row_budget(N));
+  n_steps = n_step + 1;
+  CUDA_CHECK(cudaEventRecord(ev_end[ev_slot], st));
+  return n_step;
+}
+
 // ---- Model -----------------------------------------------------------------------------------------
 
 void Model::set_tokens(int pos0, int n, const int32_t* tokens) {
@@ -1070,6 +1389,13 @@ void Model::prefill_lookup(int a, int M) {
 
 uint64_t Model::prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced) {
   return d_->prefill(a, M, sp, handle, snaps, ced);
+}
+
+int Model::prefill_cap() const { return d_->pf ? d_->pf->cap : d_->opt.prefill_rows; }
+
+uint64_t Model::prefill_batch(int N, const int* slots, const int* lens, const int32_t* tokens, const Sampling* sp,
+                              bool spec_accept) {
+  return d_->prefill_batch(N, slots, lens, tokens, sp, spec_accept);
 }
 
 }  // namespace model

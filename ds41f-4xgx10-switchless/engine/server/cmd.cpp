@@ -725,6 +725,30 @@ std::vector<float> batch_tf_loop(model::Model& m, const Cmd& c, const std::vecto
   return ms;
 }
 
+void batch_prefill_packed(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e,
+                          const std::vector<std::vector<int32_t>>& tokens, Watchdog& wd, const OnBatch& on) {
+  const int n = (int)e.size();
+  std::vector<int> slots(n), lens(n);
+  std::vector<model::Sampling> sps(n);
+  std::vector<int32_t> flat;
+  size_t total = 0;
+  for (int k = 0; k < n; ++k) total += tokens[k].size();
+  flat.reserve(total);
+  for (int k = 0; k < n; ++k) {
+    slots[k] = e[k].slot;
+    lens[k] = (int)tokens[k].size();
+    sps[k] = e[k].sp;
+    flat.insert(flat.end(), tokens[k].begin(), tokens[k].end());
+  }
+  wd.started = now_s();
+  const model::SampleOut& o =
+      m.wait(m.prefill_batch(n, slots.data(), lens.data(), flat.data(), sps.data(),
+                             (c.flags & model::kFlagSpecAccept) != 0));
+  wd.started = 0;
+  if (on)
+    for (int k = 0; k < n; ++k) on(k, o, k);
+}
+
 // B3 (cmd.h): spec_loop's accounting per entry, over batch spec steps
 std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e, Watchdog& wd,
                                        const OnBatch& on, SpecBatchStats* st, CopySrc* ext, int solo) {
@@ -1112,6 +1136,11 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
       std::vector<std::vector<int32_t>> t;
       bcast_tf(ring, c, e, t, rank);
       batch_tf_loop(m, c, e, t, wd, nullptr);
+    } else if (c.op == kCmdBatchPrefill) {
+      std::vector<BatchEntry> e;
+      std::vector<std::vector<int32_t>> t;
+      bcast_tf(ring, c, e, t, rank);
+      batch_prefill_packed(m, c, e, t, wd, nullptr);
     } else if (c.op == kCmdTokens) {
       std::vector<int32_t> t(c.n);
       bcast_payload(ring, t.data(), t.size() * 4, rank);

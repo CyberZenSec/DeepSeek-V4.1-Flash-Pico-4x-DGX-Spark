@@ -68,6 +68,7 @@ enum : int32_t {
   // vision (docs/vision.md): n image spans for the prefill chunks that follow (Model::set_images; n = 0 clears
   // them); their bounds (int32 lo[n], hi[n]) and rows (bf16 [rows][5120]) follow as payloads
   kCmdImages = 21,
+  kCmdBatchPrefill = 22,  // Wave 7B-1: packed multi-session prefill (Model::prefill_batch)
 };
 enum : uint32_t { kPfSample = 1, kPfCed = 2 };  // kPfCed: a CED chunk (Model::prefill's ced, docs/ced.md)
 struct Cmd {
@@ -223,6 +224,8 @@ std::vector<BatchEnd> batch_loop(model::Model& m, const Cmd& c, const std::vecto
 std::vector<float> batch_tf_loop(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e,
                                  const std::vector<std::vector<int32_t>>& tokens, Watchdog& wd, const OnBatch& on,
                                  model::Sink* sink = nullptr);
+void batch_prefill_packed(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e,
+                          const std::vector<std::vector<int32_t>>& tokens, Watchdog& wd, const OnBatch& on);
 // kCmdBatchTf's payloads after bcast: the entries (c.n of them), then every entry's e[k].max_new tokens in entry
 // order; rank 0 sends them, the others receive them.
 void bcast_tf(comm::Ring& ring, const Cmd& c, std::vector<BatchEntry>& e, std::vector<std::vector<int32_t>>& tokens,

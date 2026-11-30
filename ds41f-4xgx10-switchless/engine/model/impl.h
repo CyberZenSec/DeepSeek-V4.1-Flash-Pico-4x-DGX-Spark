@@ -354,6 +354,10 @@ struct Model::Impl {
   // positions [p0, p1) between layer L's ring and the linear window buffer that starts at position base
   void ring_copy(int L, int p0, int p1, int base, bool to_lin);
   uint64_t prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced);
+  void prefill_engram_batch(int N, const int* off, const int* lens, const int32_t* tokens, int M, int set);
+  void attention_p_batch(int L, int M, int N, const int* off, const int* lens, const int* slots);
+  uint64_t prefill_batch(int N, const int* slots, const int* lens, const int32_t* tokens, const Sampling* sp,
+                         bool spec_accept);
   // CED (docs/ced.md): layer 20's compressor for an encoder chunk's rows; keeping the chunk's last
   // positions' layer-20 input; the decoder replay of [P - 128, P)
   void ced_project(int M);

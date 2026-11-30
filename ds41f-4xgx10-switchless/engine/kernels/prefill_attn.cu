@@ -70,12 +70,13 @@ struct PArgs {
   const float* sink;
   float scale;
   uint16_t* out;
+  const int* seg_base;  // Wave 7B-1: optional [rows] linear key base per session (when set, key slot = seg_base[r] + kp)
 };
 
 // block b of row r into stage st: b < 2 the window (positions pos-127+64b+k from win_lo on), else topk
 // entries 64(b-2)+k.
 // Invalid keys are zero-filled (their scores are masked; zero codes keep P*V finite).
-__device__ __forceinline__ void issue_block(const PArgs& a, uint8_t* sm, int p, int b, int st) {
+__device__ __forceinline__ void issue_block(const PArgs& a, uint8_t* sm, int p, int b, int st, int sbase = 0) {
   const int tid = threadIdx.x;
   uint8_t* cod = sm + kOffCode + st * kCodeB;
   uint8_t* scl = sm + kOffScl + st * kSclB;
@@ -86,7 +87,7 @@ __device__ __forceinline__ void issue_block(const PArgs& a, uint8_t* sm, int p, 
     for (int it = 0; it < 8; ++it) {
       const int k = (tid >> 5) + 8 * it, kp = p - (kWindow - 1) + kBlk * b + k;
       const bool ok = kp >= a.win_lo;
-      const size_t slot = ok ? (size_t)((kp - a.win.base) & a.win.mask) : 0;
+      const size_t slot = ok ? (a.seg_base ? (size_t)(sbase + kp) : (size_t)((kp - a.win.base) & a.win.mask)) : 0;
       pa::cp16(cod + k * 512 + swz(k, c) * 16, a.win.kv + slot * kHead + c * 16, ok);
       if (c == 0) {
         pa::cp16(scl + k * 32, a.win.sc + slot * 16, ok);
@@ -285,8 +286,10 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
   // positions of this row and the next (read a row ahead: the window loads and the q / table prefetch
   // need them before their row starts)
   int p_cur = __ldg(a.pos + bx), p_nxt = bx + G < a.rows ? __ldg(a.pos + bx + G) : 0;
+  int s_cur = a.seg_base ? __ldg(a.seg_base + bx) : 0;
+  int s_nxt = (a.seg_base && bx + G < a.rows) ? __ldg(a.seg_base + bx + G) : 0;
   issue_q<NG>(a, sm, bx, hg, p_cur, 0);
-  issue_block(a, sm, p_cur, 0, 0);
+  issue_block(a, sm, p_cur, 0, 0, s_cur);
   pa::cp_commit();
 
   uint32_t qa[16][4];
@@ -298,6 +301,8 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
     if (b == 0 && ri > 0) {
       p_cur = p_nxt;
       p_nxt = r + G < a.rows ? __ldg(a.pos + r + G) : 0;
+      s_cur = s_nxt;
+      s_nxt = (a.seg_base && r + G < a.rows) ? __ldg(a.seg_base + r + G) : 0;
     }
     pa::cp_wait_all();
     __syncthreads();
@@ -310,7 +315,9 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
     }
     // prefetch the next block; with block 0 this row's topk (first read by block 1's prefetch), with
     // block 1 the next row's q (this row's was read at block 0)
-    if (it + 1 < nitems) issue_block(a, sm, b + 1 < a.nb ? p_cur : p_nxt, b + 1 < a.nb ? b + 1 : 0, st ^ 1);
+    if (it + 1 < nitems)
+      issue_block(a, sm, b + 1 < a.nb ? p_cur : p_nxt, b + 1 < a.nb ? b + 1 : 0, st ^ 1,
+                  b + 1 < a.nb ? s_cur : s_nxt);
     if (b == 0 && a.kmax > 0) issue_tk(a, sm, r);
     if (b == 1 && r + G < a.rows) issue_q<NG>(a, sm, r + G, hg, p_nxt, (ri + 1) & 1);
     pa::cp_commit();
@@ -458,7 +465,7 @@ constexpr int k32OffTab = k32OffP + 2 * kHeads * kPS * 2;
 constexpr int k32Smem = k32OffTab + 2 * (kRope / 2) * 8;
 static_assert(k32Smem <= 101376, "32-head shared memory");
 
-__device__ __forceinline__ void issue_block32(const PArgs& a, uint8_t* sm, int p, int b, int st) {
+__device__ __forceinline__ void issue_block32(const PArgs& a, uint8_t* sm, int p, int b, int st, int sbase = 0) {
   const int tid = threadIdx.x;
   uint8_t* scl = sm + k32OffScl + st * kSclB;
   uint8_t* val = sm + k32OffValid + st * kBlk;
@@ -469,7 +476,7 @@ __device__ __forceinline__ void issue_block32(const PArgs& a, uint8_t* sm, int p
     for (int it = 0; it < 8; ++it) {
       const int k = (tid >> 5) + 8 * it, kp = p - (kWindow - 1) + kBlk * b + k;
       const bool ok = kp >= a.win_lo;
-      const size_t slot = ok ? (size_t)((kp - a.win.base) & a.win.mask) : 0;
+      const size_t slot = ok ? (a.seg_base ? (size_t)(sbase + kp) : (size_t)((kp - a.win.base) & a.win.mask)) : 0;
       pa::cp16(cod + k * 512 + swz(k, c) * 16, a.win.kv + slot * kHead + c * 16, ok);
       if (c == 0) {
         pa::cp16(scl + k * 32, a.win.sc + slot * 16, ok);
@@ -710,8 +717,10 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_kernel(PArgs a) {
 
   int p_cur = __ldg(a.pos + bx);
   int p_nxt = bx + G < a.rows ? __ldg(a.pos + bx + G) : 0;
+  int s_cur = a.seg_base ? __ldg(a.seg_base + bx) : 0;
+  int s_nxt = (a.seg_base && bx + G < a.rows) ? __ldg(a.seg_base + bx + G) : 0;
   issue_q32(a, sm, bx, hg_pair, p_cur, 0);
-  issue_block32(a, sm, p_cur, 0, 0);
+  issue_block32(a, sm, p_cur, 0, 0, s_cur);
   if (a.kmax > 0) issue_tk32(a, sm, bx);
   pa::cp_commit();
 
@@ -803,6 +812,8 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_kernel(PArgs a) {
     if (ri > 0) {
       p_cur = p_nxt;
       p_nxt = r + G < a.rows ? __ldg(a.pos + r + G) : 0;
+      s_cur = s_nxt;
+      s_nxt = (a.seg_base && r + G < a.rows) ? __ldg(a.seg_base + r + G) : 0;
     }
     for (int b = 0; b < a.nb; ++b) {
       const int st = b < 2 ? 0 : (b & 1);
@@ -845,7 +856,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_kernel(PArgs a) {
       else pv_block32<false>(cod, scl, ps0, ps1, w, o0, o1);
       if (b < 2 && b + 1 < a.nb) {
         __syncthreads();  // pv_block done reading cod[0..32KB)
-        issue_block32(a, sm, p_cur, b + 1, (b + 1) < 2 ? 0 : ((b + 1) & 1));
+        issue_block32(a, sm, p_cur, b + 1, (b + 1) < 2 ? 0 : ((b + 1) & 1), s_cur);
         pa::cp_commit();
       }
     }
@@ -874,7 +885,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_kernel(PArgs a) {
     write_hg(1, o1, l0[1], l1[1], m0[1], m1[1]);
     if (ri + 1 < nrows) {
       __syncthreads();  // done with cod and tk of row r; issue b=0 + tk of row r+G
-      issue_block32(a, sm, p_nxt, 0, 0);
+      issue_block32(a, sm, p_nxt, 0, 0, s_nxt);
       if (a.kmax > 0) issue_tk32(a, sm, r + G);
       pa::cp_commit();
     }
@@ -1077,8 +1088,10 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_nvf4_kernel(PArgs a) {
 
   int p_cur = __ldg(a.pos + bx);
   int p_nxt = bx + G < a.rows ? __ldg(a.pos + bx + G) : 0;
+  int s_cur = a.seg_base ? __ldg(a.seg_base + bx) : 0;
+  int s_nxt = (a.seg_base && bx + G < a.rows) ? __ldg(a.seg_base + bx + G) : 0;
   issue_q32(a, sm, bx, hg_pair, p_cur, 0);
-  issue_block32(a, sm, p_cur, 0, 0);
+  issue_block32(a, sm, p_cur, 0, 0, s_cur);
   if (a.kmax > 0) issue_tk32(a, sm, bx);
   pa::cp_commit();
 
@@ -1168,6 +1181,8 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_nvf4_kernel(PArgs a) {
     if (ri > 0) {
       p_cur = p_nxt;
       p_nxt = r + G < a.rows ? __ldg(a.pos + r + G) : 0;
+      s_cur = s_nxt;
+      s_nxt = (a.seg_base && r + G < a.rows) ? __ldg(a.seg_base + r + G) : 0;
     }
     // Phase 1: exact FP8 window blocks (b = 0, 1)
     {
@@ -1203,7 +1218,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_nvf4_kernel(PArgs a) {
         pv_block32<true>(cod, scl, ps0, ps1, w, o0, o1);
         if (b + 1 < a.nb) {
           __syncthreads();
-          issue_block32(a, sm, p_cur, b + 1, (b + 1) < 2 ? 0 : ((b + 1) & 1));
+          issue_block32(a, sm, p_cur, b + 1, (b + 1) < 2 ? 0 : ((b + 1) & 1), s_cur);
           pa::cp_commit();
         }
       }
@@ -1291,7 +1306,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_nvf4_kernel(PArgs a) {
     write_hg(1, o1, l0[1], l1[1], m0[1], m1[1]);
     if (ri + 1 < nrows) {
       __syncthreads();
-      issue_block32(a, sm, p_nxt, 0, 0);
+      issue_block32(a, sm, p_nxt, 0, 0, s_nxt);
       if (a.kmax > 0) issue_tk32(a, sm, r + G);
       pa::cp_commit();
     }
@@ -1302,7 +1317,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_nvf4_kernel(PArgs a) {
 
 void sparse_attn_p(const uint16_t* q_pre, const int* pos, int rows, const float2* table, attn::Window win,
                    attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, cudaStream_t s,
-                   int win_lo) {
+                   int win_lo, const int* seg_base) {
   static const int nsm = [] {
     int d, n;
     CUDA_CHECK(cudaGetDevice(&d));
@@ -1326,13 +1341,14 @@ void sparse_attn_p(const uint16_t* q_pre, const int* pos, int rows, const float2
   a.sink = sink;
   a.scale = (float)std::pow(512.0, -0.5);
   a.out = out;
+  a.seg_base = seg_base;
   attn_p_kernel<1><<<std::min(rows, nsm), kThreads, kSmem, s>>>(a);
   CUDA_CHECK(cudaGetLastError());
 }
 
 void sparse_attn_dp_p(const uint16_t* q_pre, const int* pos, int rows, const float2* table, attn::Window win,
                       attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out,
-                      cudaStream_t s, int win_lo) {
+                      cudaStream_t s, int win_lo, const int* seg_base) {
   static const int nsm = [] {
     int d, n;
     CUDA_CHECK(cudaGetDevice(&d));
@@ -1360,6 +1376,7 @@ void sparse_attn_dp_p(const uint16_t* q_pre, const int* pos, int rows, const flo
   a.sink = sink;
   a.scale = (float)std::pow(512.0, -0.5);
   a.out = out;
+  a.seg_base = seg_base;
   if (sched == 1 && rows > 1) {
     attn_p_kernel<4><<<dim3(4, rows), kThreads, kSmem, s>>>(a);
   } else {
@@ -1371,7 +1388,7 @@ void sparse_attn_dp_p(const uint16_t* q_pre, const int* pos, int rows, const flo
 
 void sparse_attn_dp32_p(const uint16_t* q_pre, const int* pos, int rows, const float2* table, attn::Window win,
                         attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out,
-                        cudaStream_t s, int win_lo, bool out_fp8) {
+                        cudaStream_t s, int win_lo, bool out_fp8, const int* seg_base) {
   static const int nsm = [] {
     int d, n;
     CUDA_CHECK(cudaGetDevice(&d));
@@ -1401,6 +1418,7 @@ void sparse_attn_dp32_p(const uint16_t* q_pre, const int* pos, int rows, const f
   a.sink = sink;
   a.scale = (float)std::pow(512.0, -0.5);
   a.out = out;
+  a.seg_base = seg_base;
   const int rg = std::min(rows, std::max(1, nsm / 2));
   if (out_fp8)
     attn_p32_nvf4_kernel<true><<<rg * 2, kThreads, k32Smem, s>>>(a);

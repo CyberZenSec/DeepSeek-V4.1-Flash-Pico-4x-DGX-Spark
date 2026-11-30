@@ -1165,22 +1165,24 @@ class Server {
       total_tok += n;
     }
 
-    const int G = std::max(1, std::min<int>(model::kMaxSessRows, model::kMaxRows / N));
-    Cmd bc{};
-    bc.op = kCmdBatchTf;
-    bc.rows = G;
-    bc.n = N;
-    bc.slot = e[0].slot;
     static const bool bp_accept = !getenv("DSGB10_BATCH_PREFILL_ACCEPT") || atoi(getenv("DSGB10_BATCH_PREFILL_ACCEPT")) != 0;
-    bc.flags = model::kFlagNoHead | (bp_accept && m_.spec_batch_entries() >= 2 ? model::kFlagSpecAccept : 0);
-    issue(bc);
-    bcast_tf(ring_, bc, e, toks, 0);
+    static const bool bp_packed = !getenv("DSGB10_BATCH_PREFILL_PACKED") || atoi(getenv("DSGB10_BATCH_PREFILL_PACKED")) != 0;
+    int max_len = 0;
+    for (int k = 0; k < N; ++k) max_len = std::max(max_len, e[k].max_new);
+    const bool use_packed = bp_packed && N >= 2 && total_tok >= 768 && max_len <= 128 && total_tok <= m_.prefill_cap();
 
-    std::vector<int> seen(N, 0);
     std::vector<int32_t> tok0(N, 0);
     std::vector<char> sent(N, 0);
-    batch_tf_loop(m_, bc, e, toks, wd_, [&](int k, const model::SampleOut& o, int row) {
-      if (++seen[k] == e[k].max_new) {
+    if (use_packed) {
+      Cmd bc{};
+      bc.op = kCmdBatchPrefill;
+      bc.rows = total_tok;
+      bc.n = N;
+      bc.slot = e[0].slot;
+      bc.flags = bp_accept && m_.spec_batch_entries() >= 2 ? model::kFlagSpecAccept : 0;
+      issue(bc);
+      bcast_tf(ring_, bc, e, toks, 0);
+      batch_prefill_packed(m_, bc, e, toks, wd_, [&](int k, const model::SampleOut& o, int row) {
         Flight& f = fl[k];
         f.t_first = now_s();
         if (!Io::cancelled(f.rq)) {
@@ -1189,12 +1191,37 @@ class Server {
           f.out.push_back(tok0[k]);
           sent[k] = 1;
         }
-      }
-    });
-
-    const double dt_ms = 1e3 * (now_s() - t_batch0);
-    std::printf("serve: batch_prefill %d requests (%d tokens, G=%d) in %.1f ms (%.0f tok/s)\n",
-                N, total_tok, G, dt_ms, total_tok / std::max(1e-6, dt_ms * 1e-3));
+      });
+      const double dt_ms = 1e3 * (now_s() - t_batch0);
+      std::printf("serve: batch_prefill_packed %d requests (%d tokens) in %.1f ms (%.0f tok/s)\n",
+                  N, total_tok, dt_ms, total_tok / std::max(1e-6, dt_ms * 1e-3));
+    } else {
+      const int G = std::max(1, std::min<int>(model::kMaxSessRows, model::kMaxRows / N));
+      Cmd bc{};
+      bc.op = kCmdBatchTf;
+      bc.rows = G;
+      bc.n = N;
+      bc.slot = e[0].slot;
+      bc.flags = model::kFlagNoHead | (bp_accept && m_.spec_batch_entries() >= 2 ? model::kFlagSpecAccept : 0);
+      issue(bc);
+      bcast_tf(ring_, bc, e, toks, 0);
+      std::vector<int> seen(N, 0);
+      batch_tf_loop(m_, bc, e, toks, wd_, [&](int k, const model::SampleOut& o, int row) {
+        if (++seen[k] == e[k].max_new) {
+          Flight& f = fl[k];
+          f.t_first = now_s();
+          if (!Io::cancelled(f.rq)) {
+            tok0[k] = o.row[row].token;
+            tokens(f.rq, o, row);
+            f.out.push_back(tok0[k]);
+            sent[k] = 1;
+          }
+        }
+      });
+      const double dt_ms = 1e3 * (now_s() - t_batch0);
+      std::printf("serve: batch_prefill %d requests (%d tokens, G=%d) in %.1f ms (%.0f tok/s)\n",
+                  N, total_tok, G, dt_ms, total_tok / std::max(1e-6, dt_ms * 1e-3));
+    }
 
     for (int k = 0; k < N; ++k) {
       Flight& f = fl[k];

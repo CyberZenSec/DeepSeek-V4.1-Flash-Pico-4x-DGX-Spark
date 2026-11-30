@@ -283,6 +283,12 @@ class Model {
   size_t prefill_init(comm::Ring& ring);
   uint64_t prefill(int a, int M, const Sampling* sp = nullptr, int handle = -1, const std::vector<int>& snaps = {},
                    bool ced = false);
+  // Wave 7B-1: packed multi-session prefill for N cold prompts (each 1 <= lens[k] <= 128, sum(lens) <= prefill_cap()).
+  // Runs all N prompts in one 40-layer prefill pass (DP=4 NVFP4/MXFP4), samples the N final tokens, and populates
+  // each slot's window ring, compressed KV/carry, and (when spec_accept) DSpark KV windows.
+  int prefill_cap() const;
+  uint64_t prefill_batch(int N, const int* slots, const int* lens, const int32_t* tokens, const Sampling* sp,
+                         bool spec_accept = true);
   // The last prefill chunk's GPU time in ms (waits for the chunk): [0] the encoder (layers 0-19; every
   // layer without ced), [1] CED's projection, keep and replay, [2] the head and the sampling, [3] the
   // draft module's windows.

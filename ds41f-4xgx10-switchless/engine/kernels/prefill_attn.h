@@ -19,18 +19,18 @@ namespace dsk {
 // to bf16 for PV and the sink in the denominator, as the reference; not bit-exact (summation order).
 void sparse_attn_p(const uint16_t* q_pre, const int* pos, int rows, const float2* table, attn::Window win,
                    attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, cudaStream_t s,
-                   int win_lo = 0);
+                   int win_lo = 0, const int* seg_base = nullptr);
 // Data-parallel (64-head, 4 head-groups of 16) sparse attention for row-sharded prefill:
 // q_pre [rows][64][512], sink [64], out [rows][64][512], topk [rows][kmax], pos [rows].
 void sparse_attn_dp_p(const uint16_t* q_pre, const int* pos, int rows, const float2* table, attn::Window win,
                       attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out,
-                      cudaStream_t s, int win_lo = 0);
+                      cudaStream_t s, int win_lo = 0, const int* seg_base = nullptr);
 // 32-head fused DP sparse attention (2 head-groups per CTA, 2 CTAs per row = 64 heads):
 // halves KV DRAM/L2/SMEM loads and FP4->FP16 dequantization by reusing each unpacked KV block
 // across 32 query heads simultaneously.
 void sparse_attn_dp32_p(const uint16_t* q_pre, const int* pos, int rows, const float2* table, attn::Window win,
                         attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out,
-                        cudaStream_t s, int win_lo = 0, bool out_fp8 = false);
+                        cudaStream_t s, int win_lo = 0, bool out_fp8 = false, const int* seg_base = nullptr);
 
 // ---- indexer (prefill_index.cu) ---------------------------------------------------------------------
 // attn::index_score's dense scan (one part) for many rows, bit-identical: keys[r][i] for positions

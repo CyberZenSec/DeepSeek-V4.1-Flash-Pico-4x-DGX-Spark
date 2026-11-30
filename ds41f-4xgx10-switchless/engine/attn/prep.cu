@@ -126,6 +126,59 @@ __global__ void kv_write_sets_kernel(KvSets a, const int* count, const int* pos0
   kv_write_warp(k.kv_pre + (size_t)r * kHead, nw, p, table, win_at(k.win, r), nullptr, lane);
 }
 
+__global__ void kv_write_packed_kernel(const uint16_t* kv_pre, const uint16_t* norm_w, const int* pos,
+                                       const float2* table, uint8_t* lin_kv, uint8_t* lin_sc, Window ring, int rows) {
+  int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
+  if (row >= rows) return;
+  float nw[16];
+#pragma unroll
+  for (int j = 0; j < 16; ++j) nw[j] = bf2f(norm_w[lane * 16 + j]);
+  float v[16];
+  const uint4* src = reinterpret_cast<const uint4*>(kv_pre + (size_t)row * kHead + lane * 16);
+  uint4 a = src[0], b = src[1];
+  const uint32_t wds[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+#pragma unroll
+  for (int j = 0; j < 8; ++j) {
+    v[2 * j] = __uint_as_float(wds[j] << 16);
+    v[2 * j + 1] = __uint_as_float(wds[j] & 0xffff0000u);
+  }
+  float ss = 0.f;
+#pragma unroll
+  for (int j = 0; j < 16; ++j) ss = __fadd_rn(ss, __fmul_rn(v[j], v[j]));
+  ss = warp_sum(ss);
+  float r = rsqrtf(__fadd_rn(__fmul_rn(ss, 1.0f / kHead), kNormEps));
+#pragma unroll
+  for (int j = 0; j < 16; ++j) v[j] = bfround(__fmul_rn(nw[j], __fmul_rn(v[j], r)));
+  const int p = pos[row];
+  if (lane >= 28) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      float2 cs = table[(size_t)p * 32 + (lane - 28) * 8 + j];
+      rope_pair(v[2 * j], v[2 * j + 1], cs.x, cs.y, false);
+      v[2 * j] = bfround(v[2 * j]);
+      v[2 * j + 1] = bfround(v[2 * j + 1]);
+    }
+  }
+  float am = 0.f;
+#pragma unroll
+  for (int j = 0; j < 16; ++j) am = fmaxf(am, fabsf(v[j]));
+  am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+  float sc = fp8_block_scale(am);
+  uint32_t q[4] = {0, 0, 0, 0};
+#pragma unroll
+  for (int j = 0; j < 16; ++j) q[j / 4] |= (uint32_t)fp8_code(v[j], sc) << (8 * (j & 3));
+  const uint4 qv = make_uint4(q[0], q[1], q[2], q[3]);
+  const uint8_t scb = f_to_ue8m0(sc);
+  // 1. Linear packed buffer at slot = row
+  *reinterpret_cast<uint4*>(lin_kv + (size_t)row * kHead + lane * 16) = qv;
+  if ((lane & 1) == 0) lin_sc[(size_t)row * 16 + lane / 2] = scb;
+  // 2. Persistent session ring at slot = (p - rw.base) & rw.mask
+  const Window rw = win_at(ring, row);
+  const int rslot = (p - rw.base) & rw.mask;
+  *reinterpret_cast<uint4*>(rw.kv + (size_t)rslot * kHead + lane * 16) = qv;
+  if ((lane & 1) == 0) rw.sc[(size_t)rslot * 16 + lane / 2] = scb;
+}
+
 __global__ void kv_write_sets_n_kernel(KvSets a, int rows, const int* pos, const float2* table) {
   pdl_trigger();
   const KvSet& k = a.s[blockIdx.x];
@@ -249,6 +302,14 @@ void kv_write_sets_n(const KvSets& sets, int rows, const int* pos, const float2*
   const int warps = rows < 32 ? rows : 32;
   const int tiles = (rows + 31) / 32;
   launch(kv_write_sets_n_kernel, dim3(sets.n, tiles), dim3(32 * warps), 0, s, pdl, sets, rows, pos, table);
+}
+
+void kv_write_packed(const uint16_t* kv_pre, const uint16_t* norm_w, const int* pos, const float2* table,
+                     uint8_t* lin_kv, uint8_t* lin_sc, Window ring, int rows, cudaStream_t s) {
+  if (rows <= 0) return;
+  check_slots(ring, "kv_write_packed");
+  kv_write_packed_kernel<<<(rows + 3) / 4, 128, 0, s>>>(kv_pre, norm_w, pos, table, lin_kv, lin_sc, ring, rows);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 void decode_prep(const DecodePrep& a, int rows, bool pdl, cudaStream_t s) {
