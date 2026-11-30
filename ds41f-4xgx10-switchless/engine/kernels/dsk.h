@@ -297,7 +297,9 @@ void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const
 void moe_routed(const uint8_t* xq, const uint8_t* xs, int M, const float* logits, const float* bias, int E,
                 float route_scale, const MoeWeights& w, void* ws, float* y, MoeCfg cfg, cudaStream_t st,
                 int* idx_out = nullptr, float* wts_out = nullptr, const int* oea_sess = nullptr,
-                const int* oea_rows = nullptr, int oea_row0 = 0);
+                const int* oea_rows = nullptr, int oea_row0 = 0, const int32_t* dsml_tokens = nullptr,
+                const int32_t* dsml_pos_in = nullptr, const int32_t* dsml_slot_in = nullptr,
+                const int32_t* dsml_sess_in = nullptr, const int32_t* dsml_state = nullptr, int dsml_max_units = 0);
 // exact: oea_sess / oea_rows (device memory: the step's row -> session table [rows] and its row count, read when the
 // kernel runs): DSGB10_OEA's re-routing then applies only to a call whose rows (the step's rows oea_row0 ..) are of
 // two or more sessions. Null: to every call of MINROWS rows, as before.

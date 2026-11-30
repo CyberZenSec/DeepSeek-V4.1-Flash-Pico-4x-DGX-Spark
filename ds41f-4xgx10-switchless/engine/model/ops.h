@@ -176,7 +176,7 @@ struct SpecState {
 // kLowRows, a batch graph's kMaxRows).
 void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const StepIn* in, const uint64_t* ctl,
             SampleOut* outs, int32_t* fb, uint32_t* counter, cudaStream_t s, SpecState* ss = nullptr,
-            int max_rows = kDecodeRows);
+            int max_rows = kDecodeRows, int32_t* dsml_state = nullptr);
 void stamp_nohead(const StepIn* in, SampleOut* outs, cudaStream_t s);
 
 // x [R][4][5120] = embed[tokens[r]] in every copy; pre_mix [R][4] = (1, 0, 0, 0).

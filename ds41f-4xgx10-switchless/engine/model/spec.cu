@@ -1077,7 +1077,7 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   // the verdicts (the sampler's grid of kLowRows blocks: the bodies hold at most that many rows), the draft
   // module, the next step's rows, the publication
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, &sw, nullptr, 1, mode));
-  ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, ops::kLowRows);
+  ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss, ops::kLowRows, dsml_state);
   if (sp.mhd) k_mh_dump<<<kMaxSessRows, 256, 0, st>>>(sp.mh, in_d, sp.mhd);  // stack4: data collection
   // the step's session's windows (every entry of its slot table holds its slot)
   const int* slot = nunits > 1 ? in_d->slot : nullptr;
@@ -1211,7 +1211,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     g_xbody = false, g_ctail = false;
     // the verdicts, per entry: the sampler's grid by the body's rows (16 rows: the launch of before wide64)
     ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss,
-                R > kDecodeRows ? kMaxRows : kDecodeRows);
+                R > kDecodeRows ? kMaxRows : kDecodeRows, dsml_state);
     if (wide_acc && b < pb && R > kDecodeRows) {
       k_accept_wide_prep<<<1, 256, 0, st>>>(in_d, sp.ss, sp.acc_pos, sp.draft->batch_start(), R);
       CUDA_CHECK(cudaGetLastError());

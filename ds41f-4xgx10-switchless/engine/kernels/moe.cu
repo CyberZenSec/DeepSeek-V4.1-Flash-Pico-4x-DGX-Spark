@@ -64,6 +64,13 @@ struct Params {
   float sing_tau = 0.f;
   int sing_mink = kTopK;
   int sing_row0 = 0;
+  // DSML tool-call exact MoE guard: bypasses solo MoE pruning once token 128825 (｜DSML｜) enters a session's turn
+  const int32_t* dsml_tokens = nullptr;
+  const int32_t* dsml_pos_in = nullptr;
+  const int32_t* dsml_slot_in = nullptr;
+  const int32_t* dsml_sess_in = nullptr;
+  const int32_t* dsml_state = nullptr;
+  int dsml_max_units = 0;
 };
 
 // The sorted union of the experts picked by M <= RB rows, with each row's routing weight.
@@ -126,6 +133,31 @@ __device__ void build_union(Union<RB>& U, const Params& a, int M) {
       __syncthreads();
     }
     for (int r = tid; r < M; r += blockDim.x) {
+      bool row_dsml = false;
+      if (a.dsml_tokens && a.dsml_pos_in && a.dsml_slot_in && a.dsml_state && a.dsml_max_units > 0) {
+        const int live_end = a.oea_rows ? *a.oea_rows : (a.oea_row0 + M);
+        const int gr = a.oea_row0 + r;
+        if (gr < live_end) {
+          const int my_sess = a.dsml_sess_in ? a.dsml_sess_in[gr] : 0;
+          int r0 = gr;
+          if (a.dsml_sess_in) {
+            while (r0 > 0 && a.dsml_sess_in[r0 - 1] == my_sess) --r0;
+          } else {
+            r0 = 0;
+          }
+          const int u = min(max(a.dsml_slot_in[r0], 0), a.dsml_max_units - 1);
+          const int dp = a.dsml_state[u];
+          if (dp >= 0 && dp == a.dsml_pos_in[r0] && a.dsml_state[a.dsml_max_units + u] == a.dsml_tokens[r0]) {
+            row_dsml = true;
+          } else {
+            for (int j = r0; j < live_end; ++j) {
+              if (a.dsml_sess_in && a.dsml_sess_in[j] != my_sess) break;
+              if (a.dsml_tokens[j] == 128825) { row_dsml = true; break; }
+            }
+          }
+        }
+      }
+      if (row_dsml) continue;
       float ws[kTopK];
       int eids[kTopK], ord[kTopK];
       float sum_all = 0.f;
@@ -2074,7 +2106,9 @@ void moe_rows(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const
 
 void moe_routed(const uint8_t* xq, const uint8_t* xs, int M, const float* logits, const float* bias, int E,
                 float route_scale, const MoeWeights& w, void* ws, float* y, MoeCfg cfg, cudaStream_t st, int* idx_out,
-                float* wts_out, const int* oea_sess, const int* oea_rows, int oea_row0) {
+                float* wts_out, const int* oea_sess, const int* oea_rows, int oea_row0, const int32_t* dsml_tokens,
+                const int32_t* dsml_pos_in, const int32_t* dsml_slot_in, const int32_t* dsml_sess_in,
+                const int32_t* dsml_state, int dsml_max_units) {
   if (M < 1 || M > kMaxRows || E < kTopK || E > 32 * kMaskWords) die("moe_routed: M=%d E=%d", M, E);
   if (!idx_out != !wts_out) die("moe_routed: idx_out and wts_out go together");
   uint8_t* hq = static_cast<uint8_t*>(ws);
@@ -2119,8 +2153,20 @@ void moe_routed(const uint8_t* xq, const uint8_t* xs, int M, const float* logits
     }
     return r;
   }();
+  static const bool dsml_exact = [] {
+    const char* e = getenv("DSGB10_DSML_EXACT");
+    return !e || atoi(e) != 0;
+  }();
   p.prune_tau = prune.tau, p.prune_mink = prune.mink;
   p.sing_tau = prune.sing_tau, p.sing_mink = prune.sing_mink, p.sing_row0 = prune.sing_row0;
+  if (dsml_exact && dsml_tokens && dsml_state) {
+    p.dsml_tokens = dsml_tokens;
+    p.dsml_pos_in = dsml_pos_in;
+    p.dsml_slot_in = dsml_slot_in;
+    p.dsml_sess_in = dsml_sess_in;
+    p.dsml_state = dsml_state;
+    p.dsml_max_units = dsml_max_units;
+  }
   run_moe(p, cfg, st);
 }
 

@@ -331,6 +331,8 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   out_h = halloc<ops::SampleOut>(ops::kOutSlots);
   ctl_h = halloc<uint64_t>(1);
   samp_ctr = dalloc<uint32_t>(1);
+  dsml_state = dalloc<int32_t>(2 * kMaxUnits);
+  CUDA_CHECK(cudaMemset(dsml_state, 0xff, (size_t)2 * kMaxUnits * sizeof(int32_t)));
   for (auto& e : ev_beg) CUDA_CHECK(cudaEventCreate(&e));
   for (auto& e : ev_end) CUDA_CHECK(cudaEventCreate(&e));
   for (auto& e : ev_pf) CUDA_CHECK(cudaEventCreate(&e));
@@ -1090,7 +1092,8 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       mc.down = m == 1 ? 2 : 4;
       dsk::moe_routed(yq + (size_t)r0 * kDim, ys + (size_t)r0 * (kDim / 32), m, gl + (size_t)r0 * kExperts, w.gate_bias, kExperts,
                       kRouteScale, w.moe, moe_ws, ymoe + (size_t)r0 * kDim, mc, st, ridx + (size_t)r0 * kTopK,
-                      rwts + (size_t)r0 * kTopK, osess, &in_d->rows, r0);
+                      rwts + (size_t)r0 * kTopK, osess, &in_d->rows, r0, in_d->tokens, in_d->pos, in_d->slot,
+                      in_d->sess, dsml_state, kMaxUnits);
     }
   } else if (wide) {
     // wide64: DSGB10_WIDE_OEA=K0,KP (default: DSGB10_OEA's K0,KP when that is set) re-routes the wide step's rows
@@ -1120,7 +1123,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
     dsk::MoeCfg mc{};
     mc.down = R == 1 ? 2 : 4;
     dsk::moe_routed(yq, ys, R, gl, w.gate_bias, kExperts, kRouteScale, w.moe, moe_ws, ymoe, mc, st, ridx, rwts, osess,
-                    &in_d->rows);
+                    &in_d->rows, 0, in_d->tokens, in_d->pos, in_d->slot, in_d->sess, dsml_state, kMaxUnits);
   }
   if (route_ring) k_route_copy<<<1, 128, 0, st>>>(ridx, in_d, L, route_ring);
   l2pf(1, L + 1, R);
@@ -1375,7 +1378,7 @@ void Model::Impl::forward(int R, int ctx, uint32_t flags, Sink* sink, int pos0) 
     ops::stamp_nohead(in_d, out_h, st);
   } else {
     // the sampler's grid by the row budget: a step of at most 8 rows launches what it did before B4
-    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, nullptr, ops::row_budget(R));
+    ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, nullptr, ops::row_budget(R), dsml_state);
   }
 }
 

@@ -5,7 +5,7 @@
 //! matched to a session for prefix reuse, sent to rank 0, and the streamed ids are decoded, checked
 //! for stop strings and loops, and parsed into reasoning, content and tool calls.
 
-use crate::encoding::{api_tool_name, encode_messages, Delta, EncodeOptions, Encoding, StreamParser, ThinkingMode};
+use crate::encoding::{api_tool_name, encode_messages, Delta, EncodeOptions, Encoding, StreamParser, ThinkingMode, ToolPrefill};
 use crate::engine::{EngineClient, Event as EngineEvent};
 use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
 use crate::guard::{LoopGuard, StopMatcher, LINE_WINDOW_TOKENS};
@@ -264,6 +264,7 @@ pub struct Prepared {
     pub prompt: String,
     pub mode: ThinkingMode,
     pub tools: bool,
+    pub tool_prefill: ToolPrefill,
     pub stream: bool,
     pub include_usage: bool,
     pub max_tokens: u32,
@@ -486,6 +487,49 @@ fn convert_messages(msgs: &[Value], vision: bool) -> Result<Vec<Value>, String> 
     Ok(out)
 }
 
+/// Ensure messages[0] is a leading system message so tools / directives / response_format attach cleanly.
+fn ensure_system_msg(messages: &mut Vec<Value>) {
+    if messages[0]["role"] != "system" {
+        messages.insert(0, json!({"role": "system", "content": ""}));
+    }
+}
+
+/// Append an instruction note to the leading system message (handling both string and content-block arrays).
+fn append_system_note(messages: &mut Vec<Value>, note: &str) {
+    ensure_system_msg(messages);
+    let obj = messages[0].as_object_mut().unwrap();
+    match obj.get_mut("content") {
+        Some(Value::String(s)) => {
+            if !s.is_empty() {
+                s.push_str("\n\n");
+            }
+            s.push_str(note);
+        }
+        Some(Value::Array(arr)) => {
+            arr.push(json!({"type": "text", "text": note}));
+        }
+        _ => {
+            obj.insert("content".into(), json!(note));
+        }
+    }
+}
+
+/// The encoded name of a normalized tool payload (matching encoding.rs 1017 `namespace::name` rules).
+fn normalized_tool_name(tool: &Value, enc: Encoding) -> String {
+    let bare = tool.get("function").and_then(|f| f.get("name")).and_then(Value::as_str).unwrap_or("");
+    if enc == Encoding::V41_1017 && !bare.contains("::") {
+        let ns = match tool.get("namespace") {
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(Value::Object(o)) => o.get("name").and_then(Value::as_str),
+            _ => None,
+        };
+        if let Some(ns) = ns {
+            return format!("{ns}::{bare}");
+        }
+    }
+    bare.to_string()
+}
+
 pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let r = req.as_object().ok_or("the request body must be a JSON object")?;
     let msgs = r.get("messages").and_then(Value::as_array).ok_or("messages must be a list")?;
@@ -500,17 +544,93 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let mut messages = convert_messages(msgs, cfg.vision_addr.is_some())?;
     messages.iter_mut().for_each(crate::encoding::neutralize_image_placeholder);
 
-    // tools, hosted on a leading system message
-    let tool_choice_none = r.get("tool_choice").and_then(Value::as_str) == Some("none");
-    let tools: Vec<Value> = match r.get("tools") {
-        Some(Value::Array(ts)) if !ts.is_empty() && !tool_choice_none => ts.iter().map(tool_payload).collect::<Result<_, _>>()?,
+    // tools + tool_choice ("auto" | "none" | "required" | {"type": "function", "function": {"name": "..."}})
+    enum ToolChoice {
+        Auto,
+        None,
+        Required,
+        Named(String),
+    }
+    let tool_choice = match r.get("tool_choice") {
+        None | Some(Value::Null) => ToolChoice::Auto,
+        Some(Value::String(s)) => match s.as_str() {
+            "auto" => ToolChoice::Auto,
+            "none" => ToolChoice::None,
+            "required" => ToolChoice::Required,
+            other => return Err(format!("invalid tool_choice {other:?}; expected 'auto', 'none', 'required', or a function object")),
+        },
+        Some(Value::Object(o)) => {
+            let name = o
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .or_else(|| o.get("name").and_then(Value::as_str))
+                .ok_or("tool_choice object must specify function.name")?;
+            ToolChoice::Named(name.to_string())
+        }
+        Some(v) => return Err(format!("invalid tool_choice {v}")),
+    };
+    let mut tools: Vec<Value> = match r.get("tools") {
+        Some(Value::Array(ts)) if !ts.is_empty() && !matches!(tool_choice, ToolChoice::None) => {
+            ts.iter().map(tool_payload).collect::<Result<_, _>>()?
+        }
         _ => Vec::new(),
     };
-    if !tools.is_empty() {
-        if messages[0]["role"] != "system" {
-            messages.insert(0, json!({"role": "system", "content": ""}));
+    let mut forced_name: Option<String> = None;
+    let mut force_required = false;
+    match &tool_choice {
+        ToolChoice::Auto | ToolChoice::None => {}
+        ToolChoice::Required => {
+            if tools.is_empty() {
+                return Err("tool_choice 'required' requires a non-empty tools list".into());
+            }
+            force_required = true;
         }
+        ToolChoice::Named(target) => {
+            if tools.is_empty() {
+                return Err(format!("tool_choice function '{target}' requires a non-empty tools list"));
+            }
+            let matched = tools.iter().find(|t| {
+                let enc_name = normalized_tool_name(t, cfg.encoding);
+                let bare = t.get("function").and_then(|f| f.get("name")).and_then(Value::as_str).unwrap_or("");
+                enc_name == *target || bare == *target
+            }).cloned().ok_or_else(|| format!("tool_choice function '{target}' not found in tools"))?;
+            let enc_name = normalized_tool_name(&matched, cfg.encoding);
+            tools = vec![matched];
+            forced_name = Some(enc_name);
+        }
+    }
+    if !tools.is_empty() {
+        ensure_system_msg(&mut messages);
         messages[0].as_object_mut().unwrap().insert("tools".into(), Value::Array(tools.clone()));
+        if let Some(ref name) = forced_name {
+            append_system_note(&mut messages, &format!("You MUST invoke the `{name}` tool to respond to the user. Do not reply with plain text without invoking `{name}`."));
+        } else if force_required {
+            append_system_note(&mut messages, "You MUST invoke at least one of the available tools to respond. Do not reply with plain text alone.");
+        }
+        if r.get("parallel_tool_calls") == Some(&Value::Bool(false)) {
+            append_system_note(&mut messages, "Invoke at most ONE tool call in your response (do not invoke multiple tools in parallel).");
+        }
+    }
+
+    // response_format ("text" | "json_object" | "json_schema")
+    if let Some(rf) = r.get("response_format").filter(|v| !v.is_null()) {
+        let rf_obj = rf.as_object().ok_or("response_format must be an object")?;
+        match rf_obj.get("type").and_then(Value::as_str) {
+            Some("text") | None => {}
+            Some("json_object") => {
+                ensure_system_msg(&mut messages);
+                messages[0].as_object_mut().unwrap().insert("response_format".into(), json!({"type": "object"}));
+                append_system_note(&mut messages, "Respond with a single raw valid JSON object only. Do not wrap in markdown code fences.");
+            }
+            Some("json_schema") => {
+                ensure_system_msg(&mut messages);
+                let schema_val = rf_obj.get("json_schema").cloned().unwrap_or_else(|| rf.clone());
+                messages[0].as_object_mut().unwrap().insert("response_format".into(), schema_val);
+                append_system_note(&mut messages, "Respond with raw valid JSON matching the schema only. Do not wrap in markdown code fences or add extra text.");
+            }
+            Some(other) => return Err(format!("unsupported response_format type {other:?}")),
+        }
     }
 
     // Thinking and effort. A request that sends what it sent before is answered as before:
@@ -552,10 +672,24 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let mut o = EncodeOptions::new(mode);
     o.reasoning_effort = Some(&budget);
     o.encoding = cfg.encoding;
-    let (prompt, images) = encode_messages(&messages, &o).map_err(|e| format!("cannot encode messages: {e}"))?;
+    let (mut prompt, images) = encode_messages(&messages, &o).map_err(|e| format!("cannot encode messages: {e}"))?;
     if images.len() > crate::vision::MAX_IMAGES {
         return Err(format!("at most {} images per request", crate::vision::MAX_IMAGES));
     }
+    // In Chat mode, prefill the DSML opening for forced tool_choice so compliance is deterministic.
+    let tool_prefill = if mode == ThinkingMode::Chat && !tools.is_empty() {
+        if let Some(name) = forced_name {
+            prompt.push_str(&format!("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"{name}\">\n"));
+            ToolPrefill::Invoke(name)
+        } else if force_required {
+            prompt.push_str("\n\n<｜DSML｜ calls>\n");
+            ToolPrefill::Calls
+        } else {
+            ToolPrefill::None
+        }
+    } else {
+        ToolPrefill::None
+    };
 
     // sampling and limits
     let max_tokens = match r.get("max_completion_tokens").filter(|v| !v.is_null()).or(r.get("max_tokens").filter(|v| !v.is_null())) {
@@ -594,6 +728,7 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
         prompt,
         mode,
         tools: !tools.is_empty(),
+        tool_prefill,
         stream,
         include_usage,
         max_tokens,
@@ -894,7 +1029,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
-        parser: StreamParser::with_tools(p.mode, p.tools),
+        parser: StreamParser::with_prefill(p.mode, p.tools, p.tool_prefill.clone()),
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
@@ -974,7 +1109,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
-        parser: StreamParser::with_tools(p.mode, p.tools),
+        parser: StreamParser::with_prefill(p.mode, p.tools, p.tool_prefill.clone()),
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
@@ -1767,5 +1902,44 @@ pub(crate) mod tests {
         assert_eq!(post_status(4096, 1 << 20).await, 413);
         // the limit follows the setting
         assert_eq!(post_status(2 << 20, 1 << 20).await, 200);
+    }
+
+    #[test]
+    fn tool_choice_and_response_format() {
+        let tools = json!([
+            {"type": "function", "function": {"name": "get_weather", "description": "Weather", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "get_stock", "description": "Stock", "parameters": {"type": "object"}}},
+        ]);
+        // required in Chat mode prefills DSML calls header
+        let p = prepare(&cfg(), &json!({"messages": [{"role": "user", "content": "hi"}], "tools": tools, "tool_choice": "required"})).unwrap();
+        assert_eq!(p.tool_prefill, ToolPrefill::Calls);
+        assert!(p.prompt.ends_with("\n\n<｜DSML｜ calls>\n"));
+        // named function filters tools and prefills invoke header in Chat mode
+        let p = prepare(&cfg(), &json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": tools,
+            "tool_choice": {"type": "function", "function": {"name": "get_stock"}}
+        })).unwrap();
+        assert_eq!(p.tool_prefill, ToolPrefill::Invoke("get_stock".into()));
+        assert!(p.prompt.contains("get_stock") && !p.prompt.contains("get_weather"));
+        assert!(p.prompt.ends_with("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_stock\">\n"));
+        // named function in Thinking mode does NOT prefill DSML (model thinks first)
+        let p = prepare(&cfg(), &json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": tools,
+            "chat_template_kwargs": {"thinking": true},
+            "tool_choice": {"type": "function", "function": {"name": "get_stock"}}
+        })).unwrap();
+        assert_eq!(p.tool_prefill, ToolPrefill::None);
+        assert!(p.prompt.ends_with("<think>") && !p.prompt.contains("get_weather"));
+        // missing tool_choice function errors 400
+        assert!(prepare(&cfg(), &json!({"messages": [{"role": "user", "content": "hi"}], "tools": tools, "tool_choice": {"type": "function", "function": {"name": "nope"}}})).is_err());
+        // response_format attaches schema block to prompt
+        let p = prepare(&cfg(), &json!({
+            "messages": [{"role": "user", "content": "Ada"}],
+            "response_format": {"type": "json_schema", "json_schema": {"name": "p", "schema": {"type": "object", "properties": {"name": {"type": "string"}}}}}
+        })).unwrap();
+        assert!(p.prompt.contains("## Response Format:"));
+        assert!(p.prompt.contains("\"properties\""));
     }
 }
