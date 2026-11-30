@@ -154,6 +154,9 @@ void gemv_bf16x_norm_masked(const __nv_bfloat16* x, const __nv_bfloat16* norm_w,
 void gemv_bf16_norm_rows(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* W,
                          bool coded, int N, int K, float* yf, GemvCfg cfg, cudaStream_t st,
                          __nv_bfloat16* pre = nullptr);
+// Wave 8A: single-read tiled BF16X LM-head GEMM for wide steps (M <= 576, 64 vocab cols/CTA, shared sA).
+void gemm_bf16x_head(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* W,
+                     int N, int K, float* yf, __nv_bfloat16* pre, cudaStream_t st);
 // (pre: a buffer [M][K]; the rows are then normalised once into it by a small kernel instead of in every
 // CTA of the head kernel: the same bits)
 // wo_a: FP8 W [N][K] with [N/32][K/32] scales, widened to bf16 (exact; block scales <= 2^7);

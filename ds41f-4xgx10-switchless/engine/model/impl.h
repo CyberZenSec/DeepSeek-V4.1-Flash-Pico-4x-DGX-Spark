@@ -192,7 +192,7 @@ struct Model::Impl {
   bool warm[kMaxRows + 1][4] = {};
   // side streams: the mHC mixes (sa); the window/compressed KV writes and the indexer's head weights (sb)
   cudaStream_t sa = nullptr, sb = nullptr;
-  cudaEvent_t ev_fork, ev_join[2];
+  cudaEvent_t ev_fork, ev_join[2], ev_pipe[8]{};
   // Options::l2pf (kernels/l2pf.cu): the L2 prefetch's side stream and its progress
   cudaStream_t sc = nullptr;
   dsk::L2pfState* l2s = nullptr;

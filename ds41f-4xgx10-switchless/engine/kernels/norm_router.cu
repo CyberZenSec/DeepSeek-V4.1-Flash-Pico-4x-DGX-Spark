@@ -227,9 +227,85 @@ void router_topk_oea(const float* logits, const float* bias, int M, int E, int* 
   }
 }
 
+// Wave 8A: 1-read 320-thread RMSNorm for D=5120 (caches 2x uint4 = 16 bf16/thread in registers, halving x DRAM reads).
+__global__ void __launch_bounds__(320) k_rmsnorm_5120(const __nv_bfloat16* __restrict__ x,
+                                                      const __nv_bfloat16* __restrict__ w, float eps,
+                                                      __nv_bfloat16* __restrict__ yb, uint8_t* __restrict__ q,
+                                                      uint8_t* __restrict__ qs) {
+  __shared__ float ws[10];
+  const size_t row = blockIdx.x;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  pdl_launch_dependents();
+  pdl_wait();
+  const __nv_bfloat16* xr = x + row * 5120;
+  const uint4 v0 = *reinterpret_cast<const uint4*>(xr + 8 * tid);
+  const uint4 v1 = *reinterpret_cast<const uint4*>(xr + 8 * (tid + 320));
+  float ss = 0.f;
+  auto acc8 = [&](const uint4& v) {
+    const uint32_t* vv = &v.x;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float a = bf16_lo(vv[j]), b = bf16_hi(vv[j]);
+      ss = fmaf(a, a, ss);
+      ss = fmaf(b, b, ss);
+    }
+  };
+  acc8(v0);
+  acc8(v1);
+  ss = warp_sum(ss);
+  if (lane == 0) ws[warp] = ss;
+  __syncthreads();
+  if (tid == 0) {
+    float tot = 0.f;
+#pragma unroll
+    for (int i = 0; i < 10; ++i) tot += ws[i];
+    ws[0] = rsqrtf(tot * (1.0f / 5120.f) + eps);
+  }
+  __syncthreads();
+  const float r = ws[0];
+  auto emit8 = [&](const uint4& v, int c) {
+    const uint4 wv = *reinterpret_cast<const uint4*>(w + 8 * c);
+    const uint32_t* vv = &v.x;
+    const uint32_t* wp = &wv.x;
+    float y[8];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      y[2 * j] = __bfloat162float(__float2bfloat16_rn(bf16_lo(wp[j]) * (bf16_lo(vv[j]) * r)));
+      y[2 * j + 1] = __bfloat162float(__float2bfloat16_rn(bf16_hi(wp[j]) * (bf16_hi(vv[j]) * r)));
+    }
+    if (yb) {
+      uint4 o;
+      o.x = pack_bf16x2(y[0], y[1]);
+      o.y = pack_bf16x2(y[2], y[3]);
+      o.z = pack_bf16x2(y[4], y[5]);
+      o.w = pack_bf16x2(y[6], y[7]);
+      *reinterpret_cast<uint4*>(yb + row * 5120 + 8 * c) = o;
+    }
+    if (q) {
+      float amax = 0.f;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(y[j]));
+      amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+      amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+      const uint32_t e = act_scale_byte(amax);
+      uint2 qv = make_uint2(0, 0);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) (j < 4 ? qv.x : qv.y) |= quant_e4m3(y[j], e) << (8 * (j & 3));
+      *reinterpret_cast<uint2*>(q + row * 5120 + 8 * c) = qv;
+      if ((tid & 3) == 0 && qs) qs[row * 160 + (c >> 2)] = (uint8_t)e;
+    }
+  };
+  emit8(v0, tid);
+  emit8(v1, tid + 320);
+}
+
 void rmsnorm(const __nv_bfloat16* x, const __nv_bfloat16* w, int M, int D, float eps, __nv_bfloat16* y, uint8_t* q,
              uint8_t* s, cudaStream_t st, int threads) {
   if (D % 256 || D > 8192 || threads < 0 || threads % 32 || threads > 1024) die("rmsnorm: D=%d threads=%d", D, threads);
+  if (D == 5120 && threads == 0) {
+    launch_pdl(k_rmsnorm_5120, dim3(M), dim3(320), 0, st, true, x, w, eps, y, q, s);
+    return;
+  }
   launch_pdl(k_rmsnorm, dim3(M), dim3(threads ? threads : D / 8), 0, st, true, x, w, D, eps, y, q, s);
 }
 

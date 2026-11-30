@@ -1119,6 +1119,8 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   cudaGraphExec_t e;
   CUDA_CHECK(cudaGraphInstantiate(&e, g, cudaGraphInstantiateFlagUseNodePriority));
+  CUDA_CHECK(cudaGraphUpload(e, st));
+  CUDA_CHECK(cudaStreamSynchronize(st));
   CUDA_CHECK(cudaGraphDestroy(g));
   sp.graphs.emplace(ctx, e);
   CUDA_CHECK(cudaMemGetInfo(&free1, &total));
@@ -1177,10 +1179,11 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
   const bool wide_acc = !copyt && !noif && !check && (!getenv("DSGB10_WIDE_ACCEPT") || atoi(getenv("DSGB10_WIDE_ACCEPT")) != 0);
   if (wide_acc && rank == 0 && gmap.empty())
     std::printf("spec: DSGB10_WIDE_ACCEPT=1 (one-pass wide DSpark accept for R > %d)\n", kDecodeRows);
+  const int nbents = cg ? 1 : sp.bents;  // copy step graph (DSGB10_EXACT_SOLO) runs S==1 solo steps only
   IfHandles hif{}, hchk{};
-  hif.n = noif ? 0 : sp.bents;  // a handle per if node, no more: a handle no node uses is an error at instantiate
+  hif.n = noif ? 0 : nbents;  // a handle per if node, no more: a handle no node uses is an error at instantiate
   for (int k = 0; k < hif.n; ++k) CUDA_CHECK(cudaGraphConditionalHandleCreate(&hif.h[k], g, 0, 0));
-  hchk.n = check ? sp.bents : 0;
+  hchk.n = check ? nbents : 0;
   for (int k = 0; k < hchk.n; ++k) CUDA_CHECK(cudaGraphConditionalHandleCreate(&hchk.h[k], g, 0, 0));
   // the step's rows, the switch's value, the ifs' and the passes' switch's
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, nullptr, nullptr, 0, mode));
@@ -1256,7 +1259,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
   // the entries' accepts, each under its if: entry k's final rows from its row0 into its slot's windows,
   // its anchor into the draft module's batch_start()[k] (what the pass reads)
   std::vector<cudaGraph_t> ifbody;
-  for (int k = 0; k < sp.bents; ++k) {
+  for (int k = 0; k < nbents; ++k) {
     cudaGraph_t body = nullptr;
     cudaGraphNode_t node = nullptr;
     if (!noif) {
@@ -1318,10 +1321,10 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     pp.type = cudaGraphNodeTypeConditional;
     pp.conditional.handle = hpass;
     pp.conditional.type = cudaGraphCondTypeSwitch;
-    pp.conditional.size = sp.bents;
+    pp.conditional.size = nbents;
     cudaGraphNode_t psw;
     CUDA_CHECK(cudaGraphAddNode(&psw, g, tail.data(), nullptr, tail.size(), &pp));
-    for (int S = 1; S <= sp.bents; ++S) {
+    for (int S = 1; S <= nbents; ++S) {
       cudaGraph_t body = pp.conditional.phGraph_out[S - 1];
       CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, body, nullptr, nullptr, 0, mode));
       // wide64: DSGB10_DRAFT1=T: T or more entries draft in one pass (Draft::draft_batch_wide), not passes of 3
@@ -1379,6 +1382,10 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
   CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   cudaGraphExec_t e;
   const cudaError_t ie = cudaGraphInstantiate(&e, g, cudaGraphInstantiateFlagUseNodePriority);
+  if (ie == cudaSuccess) {
+    CUDA_CHECK(cudaGraphUpload(e, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+  }
   if (ie != cudaSuccess) {  // DIAGNOSTICS: what the graph holds, then the error
     size_t ng = 0;
     cudaGraphGetNodes(g, nullptr, &ng);
@@ -1554,7 +1561,7 @@ void Model::Impl::spec_fill_batch(ops::StepIn& in, int mode, const SpecBatch& b)
   if (in.copy_on) {  // copy drafts: a one-entry step's rows fit a body that is exact (spec_batch.h copy_fit)
     int S = 0;
     for (int k = 0; k < ops::kMaxSess; ++k) S += in.sess_on[k] ? 1 : 0;
-    if (S == 1) in.copy_on |= exact_solo() << 8;
+    if (S == 1 && in.sess_on[0]) in.copy_on |= exact_solo() << 8;
     else if (exact_solo()) in.copy_on = 0;  // the copy step graph holds one-entry bodies only: no window in a shared step
   }
   in.copy_cap = std::max(1, std::min(b.copy_cap, spec_row_cap()));

@@ -202,6 +202,7 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   }
   CUDA_CHECK(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming));
   for (auto& e : ev_join) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+  for (auto& e : ev_pipe) CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
   c8k.tiled = c8.tiled = true;
   const int R = kMaxRows;
   if (opt.slots < 1 || opt.slots > kMaxSlots) die("model: %d session slots (1..%d)", opt.slots, kMaxSlots);
@@ -358,6 +359,7 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
 
 Model::Impl::~Impl() {
   for (auto& g : graphs) cudaGraphExecDestroy(g.second);
+  for (auto& e : ev_pipe) if (e) cudaEventDestroy(e);
   cudaStreamDestroy(sa);
   cudaStreamDestroy(sb);
 }
@@ -902,6 +904,18 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
                     attn::AttnScratch{po, pml, kMaxSplits}, st, true);
   // output projections; wo_b is row-parallel: partial sums, all-reduced in fp32 in rank order, then
   // hc_post into mid and the FFN's collapse (by attn_pre) in the same kernel
+  const bool attn_bulk = (wide_ar() && R >= ar_bulk_min(1)) || ((size_t)R * kDim * 2 + (size_t)R * ops::kMixStride * 4 > ch.cap);
+  static const int attn_pipe = [] {
+    const char* e = getenv("DSGB10_WIDE_ATTN_PIPE");
+    int v = e ? atoi(e) : 0;
+    return (v == 2 || v == 4) ? v : 0;
+  }();
+  static const int pipe_blocks = [] {
+    const char* e = getenv("DSGB10_WIDE_PIPE_BLOCKS");
+    int b = e ? atoi(e) : 12;
+    return b < 1 ? 1 : b > 48 ? 48 : b;
+  }();
+  bool attn_ar_done = false;
   if ((wx & 66) == 66) {  // exact wide: wo_a and wo_b with the 16-row kernels' sums, one read of the weights
     dsk::gemv_woa_rows(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, cwoa, st, oq, os);
     const dsk::Fp8Seg bseg{w.wob, w.sob, part, kDim};
@@ -926,7 +940,22 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   } else if (wide && (wide_fp4 & 2) && w.wob_4) {
     dsk::act_quant(o, R, kQ, o8q, o8s, st);
     dsk::gemm_woa_fp8_p(o8q, o8s, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, oq, os, st, true);
-    dsk::gemm_mxf4_k64_p(oq, os, R, w.wob_4, w.sob_4, kDim, kOPart, part, st);
+    if (attn_pipe >= 2 && attn_bulk && R >= 64) {
+      const int scols = kDim / attn_pipe;
+      for (int c = 0; c < attn_pipe; ++c) {
+        const int col0 = c * scols;
+        bf16* pbuf = part + (size_t)c * R * scols;
+        dsk::gemm_mxf4_k64_p(oq, os, R, w.wob_4 + (size_t)col0 * (kOPart / 2),
+                             w.sob_4 + (size_t)col0 * (kOPart / 32), scols, kOPart, pbuf, st);
+        CUDA_CHECK(cudaEventRecord(ev_pipe[c], st));
+        CUDA_CHECK(cudaStreamWaitEvent(sa, ev_pipe[c], 0));
+        ops::allreduce_bulk_hc_strip(ch, pbuf, false, true, R, col0, scols, scols, x, a_post, a_comb, a_pre, mid, yraw,
+                                     dumps ? sub : nullptr, pipe_blocks, sa);
+      }
+      attn_ar_done = true;
+    } else {
+      dsk::gemm_mxf4_k64_p(oq, os, R, w.wob_4, w.sob_4, kDim, kOPart, part, st);
+    }
   } else if (wide) {
     dsk::gemm_woa_p(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, oq, os, st);
     const dsk::Fp8Seg bseg{w.wob, w.sob, part, kDim};
@@ -945,11 +974,12 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   }
   l2pf(4, L, R);
   join(sa);
-  const bool attn_bulk = (wide_ar() && R >= ar_bulk_min(1)) || ((size_t)R * kDim * 2 + (size_t)R * ops::kMixStride * 4 > ch.cap);
-  if (attn_bulk) {  // fused bulk all-reduce + hc_post_pre (same bits, zero sub round-trip)
-    ops::allreduce_bulk_hc(ch, part, false, true, R, x, a_post, a_comb, a_pre, mid, yraw, dumps ? sub : nullptr, st);
-  } else {
-    ops::allreduce_hc(ch, part, false, R, x, a_post, a_comb, a_pre, mid, yraw, dumps ? sub : nullptr, st);
+  if (!attn_ar_done) {
+    if (attn_bulk) {  // fused bulk all-reduce + hc_post_pre (same bits, zero sub round-trip)
+      ops::allreduce_bulk_hc(ch, part, false, true, R, x, a_post, a_comb, a_pre, mid, yraw, dumps ? sub : nullptr, st);
+    } else {
+      ops::allreduce_hc(ch, part, false, R, x, a_post, a_comb, a_pre, mid, yraw, dumps ? sub : nullptr, st);
+    }
   }
   if (dumps) {
     dump(sink, L, "attn_out", pos0, R, sub, kDim * 2);
@@ -1109,6 +1139,51 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
                            &in_d->rows);
     else
       dsk::router_topk(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, st);
+    static const int wide_pipe = [] {
+      const char* e = getenv("DSGB10_WIDE_PIPE");
+      int v = e ? atoi(e) : 2;
+      return (v == 2 || v == 4 || v == 5) ? v : 0;
+    }();
+    static const int wide_pipe_min = getenv("DSGB10_WIDE_PIPE_MIN") ? atoi(getenv("DSGB10_WIDE_PIPE_MIN")) : 64;
+    static const int pipe_blocks = [] {
+      const char* e = getenv("DSGB10_WIDE_PIPE_BLOCKS");
+      int b = e ? atoi(e) : 12;
+      return b < 1 ? 1 : b > 48 ? 48 : b;
+    }();
+    const bool ffn_bulk_p = (wide_ar() && R >= ar_bulk_min(0)) || ((size_t)R * kDim * 4 + (size_t)R * ops::kMixStride * 4 > ch.cap);
+    const bool do_pipe = wide_sh() && wide_pipe >= 2 && R >= wide_pipe_min && ffn_bulk_p && wide_ar2() && dsk::moe_prefill_fuses(R);
+    if (do_pipe) {
+      dsk::MoePCfg mc;
+      mc.phases = 1 | 4;
+      dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, st, mc);
+      join(sb);
+      static const bool bf16rs = !getenv("DSGB10_WIDE_BF16RS") || atoi(getenv("DSGB10_WIDE_BF16RS")) != 0;
+      const int scols = kDim / wide_pipe;
+      for (int c = 0; c < wide_pipe; ++c) {
+        mc.phases = 8 | 16;
+        mc.col0 = c * scols;
+        mc.cols = scols;
+        dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, st, mc);
+        CUDA_CHECK(cudaEventRecord(ev_pipe[c], st));
+        CUDA_CHECK(cudaStreamWaitEvent(sa, ev_pipe[c], 0));
+        ops::allreduce_bulk_hc_strip(ch, ymoe, true, bf16rs, R, c * scols, scols, kDim, mid, f_post, f_comb, next_pm,
+                                     x, yraw, dumps ? sub : nullptr, pipe_blocks, sa);
+      }
+      if (route_ring) k_route_copy<<<1, 128, 0, st>>>(ridx, in_d, L, route_ring);
+      l2pf(1, L + 1, R);
+      join(sa);
+      if (dumps) {
+        dump(sink, L, "ffn_out", pos0, R, sub, kDim * 2);
+        dump(sink, L, "route_idx", pos0, R, ridx, kTopK * 4);
+        dump(sink, L, "route_w", pos0, R, rwts, kTopK * 4);
+        dump(sink, L, "hc_ffn_pre", pos0, R, next_pm, kHc * 4);
+        dump(sink, L, "hc_ffn_post", pos0, R, f_post, kHc * 4);
+        dump(sink, L, "hc_ffn_comb", pos0, R, f_comb, kHc * kHc * 4);
+        dump(sink, L, "out", pos0, R, x, kHcDim * 2);
+        dump(sink, L, "pre_mix", pos0, R, next_pm, kHc * 4);
+      }
+      return;
+    }
     if (wide_sh()) {  // bucketing + routed up, the shared expert's join, then down (+ combine)
       dsk::MoePCfg mc;
       mc.phases = 1 | 4;
@@ -1611,20 +1686,25 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
   static const bool headg = !getenv("DSGB10_HEADG") || atoi(getenv("DSGB10_HEADG")) != 0;
   if (cert_cap) cert_head(R);  // stack4: a certified body of the one-session spec graph
   else if (R > kDecodeRows && headg) {
-    static const bool headpre = getenv("DSGB10_HEADG") && atoi(getenv("DSGB10_HEADG")) >= 2;
-    // gemv_bf16_norm_rows supports up to 256 rows per call with prenorm (G=2..16), 64 without
-    const int hchunk = (headpre && !dumps) ? 256 : 64;
-    for (int r0 = 0; r0 < R; r0 += hchunk) {
-      const int m = std::min(hchunk, R - r0);
-      const bf16* hin = yraw + (size_t)r0 * kDim;
-      float* lo = logits + (size_t)r0 * kVocabPart;
-      bf16* hp = headpre && !dumps ? hfin + (size_t)r0 * kDim : nullptr;
-      if (m > kDecodeRows)
-        dsk::gemv_bf16_norm_rows(hin, norm_w, kNormEps, m, head, head_coded, kVocabPart, kDim, lo, chead, st, hp);
-      else if (head_coded)
-        dsk::gemv_bf16x_norm(hin, norm_w, kNormEps, m, head, kVocabPart, kDim, lo, nullptr, chead, st);
-      else
-        dsk::gemv_bf16_norm(hin, norm_w, kNormEps, m, head, kVocabPart, kDim, lo, nullptr, chead, st);
+    static const bool head_gemm = !getenv("DSGB10_HEAD_GEMM") || atoi(getenv("DSGB10_HEAD_GEMM")) != 0;
+    if (head_gemm && head_coded && !dumps && !detail::g_xbody && R >= 32 && R <= 576) {
+      dsk::gemm_bf16x_head(yraw, norm_w, kNormEps, R, head, kVocabPart, kDim, logits, hfin, st);
+    } else {
+      static const bool headpre = getenv("DSGB10_HEADG") && atoi(getenv("DSGB10_HEADG")) >= 2;
+      // gemv_bf16_norm_rows supports up to 256 rows per call with prenorm (G=2..16), 64 without
+      const int hchunk = (headpre && !dumps) ? 256 : 64;
+      for (int r0 = 0; r0 < R; r0 += hchunk) {
+        const int m = std::min(hchunk, R - r0);
+        const bf16* hin = yraw + (size_t)r0 * kDim;
+        float* lo = logits + (size_t)r0 * kVocabPart;
+        bf16* hp = headpre && !dumps ? hfin + (size_t)r0 * kDim : nullptr;
+        if (m > kDecodeRows)
+          dsk::gemv_bf16_norm_rows(hin, norm_w, kNormEps, m, head, head_coded, kVocabPart, kDim, lo, chead, st, hp);
+        else if (head_coded)
+          dsk::gemv_bf16x_norm(hin, norm_w, kNormEps, m, head, kVocabPart, kDim, lo, nullptr, chead, st);
+        else
+          dsk::gemv_bf16_norm(hin, norm_w, kNormEps, m, head, kVocabPart, kDim, lo, nullptr, chead, st);
+      }
     }
   } else
   for (int r0 = 0, hg = R > dsk::kLowRows && R <= kDecodeRows && (r16_exact() & 32) ? dsk::kLowRows : kDecodeRows; r0 < R; r0 += hg) {  // wide64: the head GEMVs in groups of kDecodeRows rows (exact: of 8)

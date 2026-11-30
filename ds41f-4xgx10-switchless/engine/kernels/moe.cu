@@ -71,6 +71,7 @@ struct Params {
   const int32_t* dsml_sess_in = nullptr;
   const int32_t* dsml_state = nullptr;
   int dsml_max_units = 0;
+  int dsml_mink = kTopK;
 };
 
 // The sorted union of the experts picked by M <= RB rows, with each row's routing weight.
@@ -157,7 +158,7 @@ __device__ void build_union(Union<RB>& U, const Params& a, int M) {
           }
         }
       }
-      if (row_dsml) continue;
+      if (row_dsml && a.dsml_mink >= kTopK) continue;
       float ws[kTopK];
       int eids[kTopK], ord[kTopK];
       float sum_all = 0.f;
@@ -175,7 +176,8 @@ __device__ void build_union(Union<RB>& U, const Params& a, int M) {
       }
       const float thr = a.prune_tau * sum_all;
       const float sthr = a.sing_tau * sum_all;
-      const bool row_sing = use_sing && (r >= 1 || a.sing_row0 != 0);
+      const bool row_sing = !row_dsml && use_sing && (r >= 1 || a.sing_row0 != 0);
+      const int eff_mink = row_dsml ? a.dsml_mink : a.prune_mink;
       float sum_kept = 0.f;
       for (int i = 0; i < kTopK; ++i) {
         const int k = ord[i];
@@ -184,9 +186,9 @@ __device__ void build_union(Union<RB>& U, const Params& a, int M) {
         bool drop = false;
         if (row_sing) {
           if (is_shared) drop = false;  // FREE: already loaded from DRAM by another row in this step
-          else drop = (i >= a.sing_mink && ws[k] < sthr) || (a.prune_tau > 0.f && i >= a.prune_mink && ws[k] < thr);
+          else drop = (i >= a.sing_mink && ws[k] < sthr) || (a.prune_tau > 0.f && i >= eff_mink && ws[k] < thr);
         } else {
-          drop = (a.prune_tau > 0.f) && (i >= a.prune_mink) && (ws[k] < thr);
+          drop = (a.prune_tau > 0.f) && (i >= eff_mink) && (ws[k] < thr);
         }
         if (drop) ws[k] = 0.f;
         else sum_kept += ws[k];
@@ -2166,6 +2168,12 @@ void moe_routed(const uint8_t* xq, const uint8_t* xs, int M, const float* logits
     p.dsml_sess_in = dsml_sess_in;
     p.dsml_state = dsml_state;
     p.dsml_max_units = dsml_max_units;
+    static const int dmk = [] {
+      const char* e = getenv("DSGB10_DSML_PRUNE_MINK");
+      int v = e ? atoi(e) : kTopK;
+      return v < 1 ? 1 : v > kTopK ? kTopK : v;
+    }();
+    p.dsml_mink = dmk;
   }
   run_moe(p, cfg, st);
 }
