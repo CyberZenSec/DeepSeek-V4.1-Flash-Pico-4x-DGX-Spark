@@ -119,6 +119,7 @@ enum : uint32_t {
   kFlagInjectSub = 8,  // also the FFN's input stream (mid), after it was dumped
   kFlagProfile = 16,   // every rank starts the CUDA profiler's capture range (nsys) before this step
   kFlagNoHead = 32,    // Wave 5A: skip LM head + sampler collective (intermediate batch_tf prefill steps)
+  kFlagSpecAccept = 64,  // Wave 7A-4: populate DSpark KV windows during batch_prefill via accept_wide
 };
 
 // Rank 0's view into a step (eager steps only), for the golden comparison.

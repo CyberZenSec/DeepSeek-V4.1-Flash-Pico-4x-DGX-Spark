@@ -188,7 +188,7 @@ struct Model::Impl {
   // captured steps: one graph per (rows, context bucket), captured on first use (up to kMaxRows rows: a row
   // count never used costs nothing); a row count runs eagerly once first
   std::map<std::pair<int, int>, cudaGraphExec_t> graphs;
-  bool warm[kMaxRows + 1][2] = {};
+  bool warm[kMaxRows + 1][4] = {};
   // side streams: the mHC mixes (sa); the window/compressed KV writes and the indexer's head weights (sb)
   cudaStream_t sa = nullptr, sb = nullptr;
   cudaEvent_t ev_fork, ev_join[2];
@@ -320,7 +320,7 @@ struct Model::Impl {
   void forward(int R, int ctx, uint32_t flags, Sink* sink, int pos0);
   // its rows through the model: the embedding to this rank's logits (and kFlagLogits' gather)
   void forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int pos0);
-  cudaGraphExec_t graph(int R, int ctx, bool nohead = false);  // captured on first use
+  cudaGraphExec_t graph(int R, int ctx, bool nohead = false, bool spec_acc = false);  // captured on first use
   uint64_t launch(int R, int pos0, const int32_t* tokens, const Sampling& sp, uint32_t flags, Sink* sink);
   uint64_t launch_batch(const Batch& b);
   void engram_late_batch(const int32_t* tokens);
@@ -389,6 +389,7 @@ struct Model::Impl {
   void spec_head_coded();  // code_head: the draft module's bf16 head GEMV on the coded head
   void spec_use_slot(int s);  // the draft module's eager paths act on slot s's windows
   void spec_hidden(int L, int R);  // main_hidden of the step's rows at the input of layer L
+  void spec_batch_accept(int R);   // Wave 7A-4: populate DSpark KV windows for batch_prefill step
   // prefill: main_hidden of the rows that enter the draft's window (the chunk's last 256, the 128 before
   // each snapshot), then their accept()s and the snapshots' copies of the windows. Under CED only the
   // replay (of the chunk that samples) runs layers 37-39: its 128 rows, and a snapshot at its end.

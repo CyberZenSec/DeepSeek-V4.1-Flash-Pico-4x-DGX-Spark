@@ -126,6 +126,21 @@ __global__ void kv_write_sets_kernel(KvSets a, const int* count, const int* pos0
   kv_write_warp(k.kv_pre + (size_t)r * kHead, nw, p, table, win_at(k.win, r), nullptr, lane);
 }
 
+__global__ void kv_write_sets_n_kernel(KvSets a, int rows, const int* pos, const float2* table) {
+  pdl_trigger();
+  const KvSet& k = a.s[blockIdx.x];
+  const int r = blockIdx.y * 32 + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  float nw[16];
+#pragma unroll
+  for (int j = 0; j < 16; ++j) nw[j] = bf2f(k.norm_w[lane * 16 + j]);
+  pdl_wait();
+  if (r >= rows) return;
+  const int p = pos[r];
+  if (p < 0) return;
+  kv_write_warp(k.kv_pre + (size_t)r * kHead, nw, p, table, win_at(k.win, r), nullptr, lane);
+}
+
 // ---- the fused decode path ----------------------------------------------------------------------
 // The rest of a decode step's preparation in one launch, by CTA: [0, rows): q_norm with act_quant (warp 0)
 // and kv_write (warp 1) of row b; [rows, 2 rows): compressor emit and carry of row b - rows (kv-source
@@ -226,6 +241,14 @@ void kv_write_sets(const KvSets& sets, int max_rows, const int* count, const int
     die("kv_write_sets: %d x %d", sets.n, max_rows);
   for (int i = 0; i < sets.n; ++i) check_slots(sets.s[i].win, "kv_write_sets");
   launch(kv_write_sets_kernel, dim3(sets.n), dim3(32 * max_rows), 0, s, pdl, sets, count, pos0, pos, table);
+}
+
+void kv_write_sets_n(const KvSets& sets, int rows, const int* pos, const float2* table, bool pdl, cudaStream_t s) {
+  if (sets.n < 1 || sets.n > kMaxKvSets || rows < 1 || !pos) die("kv_write_sets_n: %d x %d", sets.n, rows);
+  for (int i = 0; i < sets.n; ++i) check_slots(sets.s[i].win, "kv_write_sets_n");
+  const int warps = rows < 32 ? rows : 32;
+  const int tiles = (rows + 31) / 32;
+  launch(kv_write_sets_n_kernel, dim3(sets.n, tiles), dim3(32 * warps), 0, s, pdl, sets, rows, pos, table);
 }
 
 void decode_prep(const DecodePrep& a, int rows, bool pdl, cudaStream_t s) {

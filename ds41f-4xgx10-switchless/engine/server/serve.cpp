@@ -548,8 +548,46 @@ class Server {
     }
   }
 
+  void coalesce_ready(const std::pair<int, int>& bp, uint64_t& last_req) {
+    // Wave 7A: adaptive burst coalescing when idle so simultaneous short prompts batch together
+    // instead of stranding req #0 in a solo prefill (~165 ms penalty to reqs 1..N-1).
+    // Format: DSGB10_BATCH_PREFILL_WAIT_MS=max_ms  or  probe_ms,gap_ms,max_ms
+    static const std::tuple<int, int, int> bp_w = [] {
+      const char* e = getenv("DSGB10_BATCH_PREFILL_WAIT_MS");
+      if (!e || !*e) return std::make_tuple(0, 0, 0);
+      int a = 0, b = 0, c = 0;
+      const int n = std::sscanf(e, "%d,%d,%d", &a, &b, &c);
+      if (n == 3 && c > 0) return std::make_tuple(a, b, c);
+      if (n >= 1 && a > 0) return std::make_tuple(std::min(8, a), std::min(12, a), a);
+      return std::make_tuple(0, 0, 0);
+    }();
+    if (std::get<2>(bp_w) <= 0 || !rot_.empty() || ready_.empty()) return;
+    if (ready_.front().h.req_id == last_req) return;
+    if ((int)ready_.front().prompt.size() > bp.first) return;
+    last_req = ready_.front().h.req_id;
+    const int cap_n = std::min<int>((int)slot_.size(), model::ops::kMaxSess);
+    const double t0 = now_s();
+    const double max_s = std::get<2>(bp_w) * 1e-3;
+    while ((int)ready_.size() < cap_n) {
+      const double rem = max_s - (now_s() - t0);
+      if (rem <= 0) break;
+      const int step_ms = ready_.size() == 1 ? std::get<0>(bp_w) : std::get<1>(bp_w);
+      const int wms = std::max(1, std::min<int>(step_ms, (int)std::ceil(rem * 1e3)));
+      Event ev;
+      if (!io_.pop(ev, wms)) break;
+      if (ev.release) {
+        if (flying_.count(ev.session)) later_.insert(ev.session);
+        else release(ev.session);
+      } else if (!ev.rq.conn->dead) {
+        ready_.push_back(std::move(ev.rq));
+      }
+      drain_io();
+    }
+  }
+
   void loop() {
     const auto bp = batch_prefill_cfg();
+    uint64_t coalesced_req = 0;
     while (!g_stop) {
       sweep();
       if (bp.first > 0) drain_io();
@@ -558,6 +596,7 @@ class Server {
           ready_.push_back(std::move(wait_.front()));
           wait_.pop_front();
         }
+        coalesce_ready(bp, coalesced_req);
         if ((int)ready_.size() >= bp.second && try_batch_start(bp.first, bp.second)) continue;
       }
       Event e;
@@ -577,6 +616,7 @@ class Server {
           if (bp.first > 0) {
             ready_.push_back(std::move(e.rq));
             drain_io();
+            coalesce_ready(bp, coalesced_req);
             if ((int)ready_.size() >= bp.second && try_batch_start(bp.first, bp.second)) continue;
             Request rq = std::move(ready_.front());
             ready_.pop_front();
@@ -1131,7 +1171,8 @@ class Server {
     bc.rows = G;
     bc.n = N;
     bc.slot = e[0].slot;
-    bc.flags = model::kFlagNoHead;
+    static const bool bp_accept = !getenv("DSGB10_BATCH_PREFILL_ACCEPT") || atoi(getenv("DSGB10_BATCH_PREFILL_ACCEPT")) != 0;
+    bc.flags = model::kFlagNoHead | (bp_accept && m_.spec_batch_entries() >= 2 ? model::kFlagSpecAccept : 0);
     issue(bc);
     bcast_tf(ring_, bc, e, toks, 0);
 

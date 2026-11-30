@@ -1025,6 +1025,7 @@ __global__ void __launch_bounds__(128) k_moe_up_p(MoePArgs a) {
   // SwiGLU (gate and up of the same columns sit in this thread), routing weight, bf16 -> sH
 #pragma unroll
   for (int mi = 0; mi < 4; ++mi)
+    if (mi < mt)
 #pragma unroll
     for (int h = 0; h < 2; ++h)
 #pragma unroll
@@ -1421,6 +1422,7 @@ __global__ void __launch_bounds__(128) k_moe_down_p(MoePArgs a) {
   __nv_bfloat16* sO = reinterpret_cast<__nv_bfloat16*>(sA);
 #pragma unroll
   for (int mi = 0; mi < 4; ++mi)
+    if (mi < mt)
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const int r = mi * 16 + g, c = 32 * warp + 8 * j + 2 * t;

@@ -277,6 +277,8 @@ struct KvSets {
 };
 void kv_write_sets(const KvSets& sets, int max_rows, const int* count, const int* pos0, const float2* table, bool pdl,
                    cudaStream_t s, const int* pos = nullptr);
+// Wave 7A-4: wide kv_write_sets for arbitrary rows >= 1 (rows with pos[r] < 0 skipped).
+void kv_write_sets_n(const KvSets& sets, int rows, const int* pos, const float2* table, bool pdl, cudaStream_t s);
 // One selection's output: the top kmax (positions, or pool blocks) and their keys, rows `stride` apart.
 struct IndexSel {
   int kmax = 0;

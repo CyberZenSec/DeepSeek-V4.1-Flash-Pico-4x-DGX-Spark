@@ -195,10 +195,28 @@ struct IfHandles {
   cudaGraphConditionalHandle h[ops::kMaxSess];
   int n;  // entries with an if node (the batch graph's bents); the others' handles do not exist
 };
+__global__ void k_accept_wide_prep(const ops::StepIn* in, const ops::SpecState* ss, int* acc_pos, int* bstart,
+                                   int R_body) {
+  const int t = threadIdx.x;
+  if (t < ops::kMaxSess && t < in->nsess && in->sess_on[t]) bstart[t] = ss[t].pos0 + ss[t].count - 1;
+  for (int r = t; r < R_body; r += blockDim.x) {
+    int p = -1;
+    if (r < in->rows) {
+      const int k = in->sess[r];
+      if (in->pos[r] < ss[k].pos0 + ss[k].count) p = in->pos[r];
+    }
+    acc_pos[r] = p;
+  }
+}
+
+__global__ void k_prefill_acc_pos(const ops::StepIn* in, int* acc_pos, int R_body) {
+  for (int r = threadIdx.x; r < R_body; r += blockDim.x) acc_pos[r] = r < in->rows ? in->pos[r] : -1;
+}
+
 __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, const ops::SpecState* ss, ops::StepIn* d,
                                 int* row0, int* stab, int* bent, int* pstab, cudaGraphConditionalHandle hsw,
                                 IfHandles hif, cudaGraphConditionalHandle hpass, IfHandles hchk, int ndb, int xmask,
-                                int xbase, int cgm) {
+                                int xbase, int cgm, int wide_acc) {
   constexpr int n = sizeof(ops::StepIn) / 4;
   const uint32_t slot = *counter % ops::kInSlots;
   for (int i = threadIdx.x; i < n; i += blockDim.x)
@@ -232,7 +250,8 @@ __global__ void k_spec_in_batch(const ops::StepIn* ring, uint32_t* counter, cons
       body = xbase + j;
     }
     cudaGraphSetConditional(hsw, (unsigned)body);
-    for (int k = 0; k < hif.n; ++k) cudaGraphSetConditional(hif.h[k], d->sess_on[k] ? 1u : 0u);
+    const bool skip_if = wide_acc && !cgm && d->rows > kDecodeRows && body < xbase;
+    for (int k = 0; k < hif.n; ++k) cudaGraphSetConditional(hif.h[k], (!skip_if && d->sess_on[k]) ? 1u : 0u);
     cudaGraphSetConditional(hpass, (unsigned)(S - 1));
     for (int k = 0; k < hchk.n; ++k) cudaGraphSetConditional(hchk.h[k], d->sess_on[k] ? 1u : 0u);
   }
@@ -653,7 +672,7 @@ class RingComm final : public dspark::Comm {
   cudaStream_t pf_s_ = nullptr;
   cudaEvent_t pf_fork_ = nullptr, pf_join_ = nullptr;
   bool pf_used_ = false;
-  static constexpr uint32_t kBlock = 524288;  // wide128: the one-pass drafter's 160 rows of wq_a + wkv (144 KB)
+  static constexpr uint32_t kBlock = 1048576;  // Wave 7A-4: 1 MiB (fits 256-row accept_wide main_proj gather = 655 KB)
   comm::DevChannel ch_;
   uint32_t *send_, *recv_;
   float* f32_;
@@ -668,6 +687,7 @@ Spec::~Spec() {
   cudaFree(mh);
   cudaFree(ss);
   cudaFree(row0);
+  cudaFree(acc_pos);
   cudaFree(stab);
   cudaFree(bent);
   cudaFree(pstab);
@@ -865,6 +885,7 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
   sp.ss = dalloc<ops::SpecState>(ops::kMaxSess);  // [0] the one-session step's; B3's entries' [k]
   sp.bents = std::min({ops::kMaxSess, nslots, spec_wide_rows() ? ops::kMaxSess : kMaxSpecEnts});  // wide64: 16
   sp.row0 = dalloc<int>(ops::kMaxSess);
+  sp.acc_pos = dalloc<int>(kMaxRows);
   sp.stab = dalloc<int>((size_t)ops::kMaxSess * dspark::kMaxAcc);
   // B3 phase 2a: the draft passes over the entries (spec_batch_passes' list and tables, the draft module's
   // batch buffers), with session slots only
@@ -908,6 +929,13 @@ void Model::Impl::spec_copy_save(int k, int R, cudaStream_t s) {
 
 void Model::Impl::spec_hidden(int L, int R) {
   dspark::main_hidden(U(x), R, L - kSpecLayer0, spec->mh, true, st);
+}
+
+void Model::Impl::spec_batch_accept(int R) {
+  if (!spec || !spec->draft || !spec->acc_pos || spec->bents < 2) return;
+  k_prefill_acc_pos<<<1, 256, 0, st>>>(in_d, spec->acc_pos, R);
+  CUDA_CHECK(cudaGetLastError());
+  spec->draft->accept_wide(spec->mh, R, spec->acc_pos, in_d->slot, st);
 }
 
 // ---- prefill: the draft module's windows -------------------------------------------------------------
@@ -1116,6 +1144,9 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
   for (int i = 0; i < ops::kNumWideBuckets; ++i)
     if ((xmask >> i) & 1) xrows[xbodies++] = ops::wide_bucket_rows(i);
   const bool noif = opt.bgraph_noif, check = opt.bgraph_check;
+  const bool wide_acc = !copyt && !noif && !check && (!getenv("DSGB10_WIDE_ACCEPT") || atoi(getenv("DSGB10_WIDE_ACCEPT")) != 0);
+  if (wide_acc && rank == 0 && gmap.empty())
+    std::printf("spec: DSGB10_WIDE_ACCEPT=1 (one-pass wide DSpark accept for R > %d)\n", kDecodeRows);
   IfHandles hif{}, hchk{};
   hif.n = noif ? 0 : sp.bents;  // a handle per if node, no more: a handle no node uses is an error at instantiate
   for (int k = 0; k < hif.n; ++k) CUDA_CHECK(cudaGraphConditionalHandleCreate(&hif.h[k], g, 0, 0));
@@ -1124,7 +1155,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
   // the step's rows, the switch's value, the ifs' and the passes' switch's
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, nullptr, nullptr, 0, mode));
   k_spec_in_batch<<<1, 128, 0, st>>>(in_h, in_ctr, sp.ss, in_d, sp.row0, sp.stab, sp.bent, sp.pstab, hsw, hif, hpass,
-                                     hchk, dspark::draft_rows_batch(), xmask, pb, cg ? 1 : 0);
+                                     hchk, dspark::draft_rows_batch(), xmask, pb, cg ? 1 : 0, wide_acc ? 1 : 0);
   CUDA_CHECK(cudaGetLastError());
   cudaStreamCaptureStatus cs;
   const cudaGraphNode_t* deps = nullptr;
@@ -1151,6 +1182,11 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     // the verdicts, per entry: the sampler's grid by the body's rows (16 rows: the launch of before wide64)
     ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss,
                 R > kDecodeRows ? kMaxRows : kDecodeRows);
+    if (wide_acc && b < pb && R > kDecodeRows) {
+      k_accept_wide_prep<<<1, 256, 0, st>>>(in_d, sp.ss, sp.acc_pos, sp.draft->batch_start(), R);
+      CUDA_CHECK(cudaGetLastError());
+      sp.draft->accept_wide(sp.mh, R, sp.acc_pos, in_d->slot, st);
+    }
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
   }
   mh_on = false;

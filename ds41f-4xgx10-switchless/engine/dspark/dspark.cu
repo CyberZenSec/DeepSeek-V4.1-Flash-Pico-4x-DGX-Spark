@@ -1133,6 +1133,54 @@ void Draft::accept(const uint16_t* mh, const int* count, const int* pos0, cudaSt
   attn::kv_write_sets(sets, kMaxAcc, count, pos0, table_, true, s);
 }
 
+// Wave 7A-4: wide batched accept for all rows of a wide batch verify step or batch_prefill step.
+// Reads main_proj and wkv[0..2] ONCE per chunk of <= 256 rows (2 all_gathers vs 2*S), reusing batch_arena scratch.
+void Draft::accept_wide(const uint16_t* mh, int rows, const int* pos, const int* slot, cudaStream_t s) {
+  Buf& b = *b_;
+  if (!b.batch_arena) die("dspark::Draft: accept_wide() before enable_batch()");
+  if (rows < 1 || rows > kMaxHidden) die("dspark::Draft: accept_wide(%d)", rows);
+  constexpr int kChunk = 256;  // 256 * 1280 * 2 = 655,360 B <= RingComm::kBlock (1 MiB)
+  // Scratch carved out of b.bxa (17.2 MB) and b.bxb (17.2 MB) which are free before draft_batch_wide runs:
+  uint8_t* hq = reinterpret_cast<uint8_t*>(b.bxa);
+  uint8_t* hs = hq + (size_t)kChunk * kMainK;
+  uint16_t* mp_r = b.bxb;
+  uint16_t* mp = mp_r + (size_t)kChunk * (kDim / kRanks);
+  uint16_t* mx = mp + (size_t)kChunk * kDim;
+  uint8_t* xq = reinterpret_cast<uint8_t*>(mx + (size_t)kChunk * kDim);
+  uint8_t* xs = xq + (size_t)kChunk * kDim;
+  uint16_t* mkv_r = reinterpret_cast<uint16_t*>(xs + ((size_t)kChunk * (kDim / 32) + 255) / 256 * 256);
+  uint16_t* mkv = mkv_r + (size_t)kBlocks * kChunk * 128;
+  for (int r0 = 0; r0 < rows; r0 += kChunk) {
+    const int m = std::min(kChunk, rows - r0);
+    const uint16_t* mhp = mh + (size_t)r0 * kMainK;
+    if (w_.main_proj_4) {
+      dsk::quant_mxf4_perm_p(bf(mhp), m, kMainK, hq, hs, s);
+      dsk::gemm_mxf4_k64_p(hq, hs, m, w_.main_proj_4, w_.main_proj_4s, kDim / kRanks, kMainK, bf(mp_r), s);
+    } else {
+      dsk::act_quant(bf(mhp), m, kMainK, hq, hs, s);
+      const dsk::Fp8Seg mseg{w_.main_proj, w_.main_proj_s, bf(mp_r), kDim / kRanks};
+      dsk::gemm_fp8_p(hq, hs, m, &mseg, 1, kMainK, s);
+    }
+    const GatherSeg g{mp_r, (kDim / kRanks) * 2, mp, kDim * 2, (kDim / kRanks) * 2, m};
+    comm_->all_gather(&g, 1, s);
+    dsk::rmsnorm(bf(mp), bf(w_.main_norm), m, kDim, kEps, bf(mx), xq, xs, s);
+    dsk::Fp8Seg seg[kBlocks];
+    GatherSeg gk[kBlocks];
+    attn::KvSets sets;
+    sets.n = kBlocks;
+    for (int i = 0; i < kBlocks; ++i) {
+      uint16_t* part = mkv_r + (size_t)i * m * 128;
+      uint16_t* full = mkv + (size_t)i * m * 512;
+      seg[i] = {w_.b[i].wkv, w_.b[i].wkv_s, bf(part), 128};
+      gk[i] = {part, 128 * 2, full, 512 * 2, 128 * 2, m};
+      sets.s[i] = {full, w_.b[i].kv_norm, win(i, slot + r0)};
+    }
+    dsk::gemm_fp8_p(xq, xs, m, seg, kBlocks, kDim, s);
+    comm_->all_gather(gk, kBlocks, s);
+    attn::kv_write_sets_n(sets, m, pos + r0, table_, true, s);
+  }
+}
+
 // mHC before a sublayer: this rank's projection chunks, gathered (or, with the whole projection, all 40 here),
 // then the mixes, the pre-mix with the previous sublayer's pre (pre_in = pre: read, then overwritten with this
 // sublayer's), the norm and act_quant -> y, xq, xs
@@ -1541,9 +1589,17 @@ void Draft::draft_batch_wide(const BatchPass& p, cudaStream_t s) {
     attn::sparse_attn(b.bqb, b.bpos, {b.blo, b.bhi}, R, table_, win(i, p.slot), attn::Compressed{}, nullptr, 0, w.sink,
                       b.bo, kSplits, {b.bso, b.bsml, kSplits}, s, true);
     if (gemm) {
-      dsk::gemm_woa_p(bf(b.bo), R, w.wo_a, w.wo_a_s, 2048, 4096, 1024, nullptr, b.boq, b.bos, s);
-      const dsk::Fp8Seg ob{w.wo_b, w.wo_b_s, bf(b.bpart), kDim};
-      dsk::gemm_fp8_p(b.boq, b.bos, R, &ob, 1, 2048, s);
+      if (w.wo_a_4 && w.wo_b_4) {
+        uint8_t* o4q = reinterpret_cast<uint8_t*>(b.bqb);  // free after sparse_attn: [R][8192] bf16 >= R*4352 B
+        uint8_t* o4s = o4q + (((size_t)R * 4096 + 255) & ~(size_t)255);
+        dsk::quant_mxf4_perm_p(bf(b.bo), R, 8192, o4q, o4s, s);
+        dsk::gemm_mxf4_woa_p(o4q, o4s, R, w.wo_a_4, w.wo_a_4s, 2048, 4096, 1024, b.boq, b.bos, s);
+        dsk::gemm_mxf4_k64_p(b.boq, b.bos, R, w.wo_b_4, w.wo_b_4s, kDim, 2048, bf(b.bpart), s);
+      } else {
+        dsk::gemm_woa_p(bf(b.bo), R, w.wo_a, w.wo_a_s, 2048, 4096, 1024, nullptr, b.boq, b.bos, s);
+        const dsk::Fp8Seg ob{w.wo_b, w.wo_b_s, bf(b.bpart), kDim};
+        dsk::gemm_fp8_p(b.boq, b.bos, R, &ob, 1, 2048, s);
+      }
     } else {
       for (int r0 = 0; r0 < R; r0 += brows) {
         const int m = std::min(brows, R - r0);

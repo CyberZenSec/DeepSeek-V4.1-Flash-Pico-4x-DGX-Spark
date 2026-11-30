@@ -109,16 +109,18 @@ __device__ __forceinline__ int bin_of(float m, float l) {
 template <int RB>
 constexpr int sample_grid() { return RB <= 16 ? RB : (RB % 32 == 0 ? 32 : 16); }
 constexpr int kRepRing = 2048;
-__device__ int32_t g_rep_tok[kRepRing];
-__device__ int32_t g_rep_pos[kRepRing];
-__device__ int32_t g_rep_start = 0;
-__device__ int32_t g_rep_end = -1;
+__device__ int32_t g_rep_tok[kMaxUnits][kRepRing];
+__device__ int32_t g_rep_pos[kMaxUnits][kRepRing];
+__device__ int32_t g_rep_start[kMaxUnits];
+__device__ int32_t g_rep_end[kMaxUnits];
+__device__ uint8_t g_rep_init[kMaxUnits];
 
 template <int RB>
 __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const float* logits, int vocab0,
                                                      const StepIn* in, const uint64_t* ctl, SampleOut* outs,
                                                      int32_t* fb, uint32_t* counter, SpecState* ss, float relax,
-                                                     float lpmin, float relax_maxt, float relax_tgap, int norep) {
+                                                     float lpmin, float relax_maxt, float relax_tgap, int norep,
+                                                     float relax_b, float lpmin_b) {
   __shared__ float sv[32];
   __shared__ int si[32];
   __shared__ int hist[257];
@@ -250,8 +252,11 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
     __syncthreads();
     if (t == 0) {
       float dl = -INFINITY;
-      const bool relax_row = relax > 0.f && (greedy || (relax_maxt > 0.f && T <= relax_maxt));
-      if (relax_row && ss && in->spec == kSpecVerify && !in->sbatch && b + 1 < R) {
+      const bool is_batch = in->sbatch != 0;
+      const float eff_relax = is_batch ? relax_b : relax;
+      const bool relax_row = eff_relax > 0.f && (greedy || (relax_maxt > 0.f && T <= relax_maxt));
+      const bool has_next_draft = b + 1 < R && (!is_batch || in->sess[b + 1] == in->sess[b]);
+      if (relax_row && ss && in->spec == kSpecVerify && has_next_draft) {
         const int d = in->tokens[b + 1];
         if (d >= vocab0 && d < vocab0 + kVocabPart) dl = logits[(size_t)b * kVocabPart + (d - vocab0)];
       }
@@ -379,46 +384,61 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
         }
         tok = ui[pick], val = uv[pick], lp = uv[pick] * invT - logZ;
       }
-      // c1fast (DSGB10_RELAX, lossy, greedy one-session verify steps only): row b + 1's draft becomes row b's
-      // token when its logit is within relax of the max, so the verdict accepts it
-      const bool relax_row = relax > 0.f && (greedy || (relax_maxt > 0.f && T <= relax_maxt));
-      if (relax_row && (!greedy || tok == Mi)) {
+      // c1fast + Wave 7A-2 (DSGB10_RELAX / DSGB10_RELAX_BATCH, lossy): row b + 1's draft becomes row b's
+      // token when within the relax floor and passing the per-slot NOREP trigram + bigram-32 guard
+      const bool is_batch = in->sbatch != 0;
+      const float eff_relax = is_batch ? relax_b : relax;
+      const float eff_lpmin = is_batch ? lpmin_b : lpmin;
+      const bool relax_row = eff_relax > 0.f && (greedy || (relax_maxt > 0.f && T <= relax_maxt));
+      const bool has_next_draft = b + 1 < R && (!is_batch || in->sess[b + 1] == in->sess[b]);
+      if (relax_row && has_next_draft && (!greedy || tok == Mi)) {
         float D = -INFINITY;
         for (int r = 0; r < kRanks; ++r) D = fmaxf(D, all_[r].dl);
-        const bool pass_floor = (greedy || !(relax_tgap > 0.f)) ? (D * invT - logZ >= lpmin) : (M - D <= relax_tgap);
-        if (D > -INFINITY && M - D <= relax && pass_floor) {
+        const bool pass_floor = (greedy || !(relax_tgap > 0.f)) ? (D * invT - logZ >= eff_lpmin) : (M - D <= relax_tgap);
+        if (D > -INFINITY && M - D <= eff_relax && pass_floor) {
           const int d = in->tokens[b + 1];
           if (d != tok) {
             bool rep = false;
             if (norep > 0) {
+              const int u = min(max(in->slot[b], 0), kMaxUnits - 1);
+              const int my_sess = in->sess[b];
               const int prev = in->tokens[b];
               const int p_cur = in->pos[b];
+              int r0 = 0;
+              if (is_batch) {
+                r0 = b;
+                while (r0 > 0 && in->sess[r0 - 1] == my_sess) --r0;
+              }
+              const int p_sess0 = in->pos[r0];
+              const int rep_end = g_rep_init[u] ? g_rep_end[u] : -1;
+              const int rep_start = g_rep_start[u];
+              const bool hist_ok = p_sess0 == rep_end && g_rep_tok[u][p_sess0 & (kRepRing - 1)] == in->tokens[r0];
               int prev2 = -1;
-              if (b >= 1) {
+              if (b > r0) {
                 prev2 = in->tokens[b - 1];
-              } else if (in->pos[0] == g_rep_end && p_cur - 1 >= g_rep_start) {
+              } else if (hist_ok && p_cur - 1 >= rep_start) {
                 const int i1 = (p_cur - 1) & (kRepRing - 1);
-                if (g_rep_pos[i1] == p_cur - 1) prev2 = g_rep_tok[i1];
+                if (g_rep_pos[u][i1] == p_cur - 1) prev2 = g_rep_tok[u][i1];
               }
               if (d == prev && prev == prev2) rep = true;
-              if (!rep && in->pos[0] == g_rep_end) {
+              if (!rep && hist_ok) {
                 const int win = min(norep, kRepRing - 2);
-                const int lo = max(g_rep_start + 2, p_cur - win);
-                const int lo_bi = max(g_rep_start + 1, p_cur - 32);
-                for (int p = lo; p <= g_rep_end; ++p) {
+                const int lo = max(rep_start + 2, p_cur - win);
+                const int lo_bi = max(rep_start + 1, p_cur - 32);
+                for (int p = lo; p <= rep_end; ++p) {
                   const int i0 = p & (kRepRing - 1);
-                  if (g_rep_pos[i0] == p && g_rep_tok[i0] == d) {
+                  if (g_rep_pos[u][i0] == p && g_rep_tok[u][i0] == d) {
                     const int i1 = (p - 1) & (kRepRing - 1);
-                    if (g_rep_pos[i1] == p - 1 && g_rep_tok[i1] == prev) {
+                    if (g_rep_pos[u][i1] == p - 1 && g_rep_tok[u][i1] == prev) {
                       if (p >= lo_bi) { rep = true; break; }
                       const int i2 = (p - 2) & (kRepRing - 1);
-                      if (prev2 >= 0 && g_rep_pos[i2] == p - 2 && g_rep_tok[i2] == prev2) { rep = true; break; }
+                      if (prev2 >= 0 && g_rep_pos[u][i2] == p - 2 && g_rep_tok[u][i2] == prev2) { rep = true; break; }
                     }
                   }
                 }
               }
               if (!rep) {
-                for (int j = 0; j < b; ++j) {
+                for (int j = r0; j < b; ++j) {
                   if (in->tokens[j] == prev && in->tokens[j + 1] == d) { rep = true; break; }
                 }
               }
@@ -470,6 +490,24 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
         ss[k].count = v[k].rows;
         ss[k].pos0 = v[k].pos0;
         ss[k].bonus = in->force >= 0 ? in->force : v[k].bonus;
+        if (norep > 0) {
+          const int u = min(max(in->sess_slot[k], 0), kMaxUnits - 1);
+          const int p0 = v[k].pos0;
+          const int r0 = v[k].row0;
+          const int nk = v[k].rows - 1;
+          if (!g_rep_init[u] || p0 != g_rep_end[u] || g_rep_tok[u][p0 & (kRepRing - 1)] != in->tokens[r0]) {
+            g_rep_start[u] = p0;
+            g_rep_tok[u][p0 & (kRepRing - 1)] = in->tokens[r0];
+            g_rep_pos[u][p0 & (kRepRing - 1)] = p0;
+            g_rep_init[u] = 1;
+          }
+          for (int j = 0; j <= nk; ++j) {
+            const int pj = p0 + 1 + j;
+            g_rep_tok[u][pj & (kRepRing - 1)] = vfb[r0 + j];
+            g_rep_pos[u][pj & (kRepRing - 1)] = pj;
+          }
+          g_rep_end[u] = p0 + nk + 1;
+        }
       }
       o.rows = R;
       o.pos0 = in->pos[0];
@@ -485,18 +523,20 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       while (n < R - 1 && vfb[n] == in->tokens[n + 1]) ++n;
     }
     if (norep > 0) {
+      const int u = min(max(in->slot[0], 0), kMaxUnits - 1);
       const int p0 = in->pos[0];
-      if (p0 != g_rep_end) {
-        g_rep_start = p0;
-        g_rep_tok[p0 & (kRepRing - 1)] = in->tokens[0];
-        g_rep_pos[p0 & (kRepRing - 1)] = p0;
+      if (!g_rep_init[u] || p0 != g_rep_end[u] || g_rep_tok[u][p0 & (kRepRing - 1)] != in->tokens[0]) {
+        g_rep_start[u] = p0;
+        g_rep_tok[u][p0 & (kRepRing - 1)] = in->tokens[0];
+        g_rep_pos[u][p0 & (kRepRing - 1)] = p0;
+        g_rep_init[u] = 1;
       }
       for (int j = 0; j <= n; ++j) {
         const int pj = p0 + 1 + j;
-        g_rep_tok[pj & (kRepRing - 1)] = vfb[j];
-        g_rep_pos[pj & (kRepRing - 1)] = pj;
+        g_rep_tok[u][pj & (kRepRing - 1)] = vfb[j];
+        g_rep_pos[u][pj & (kRepRing - 1)] = pj;
       }
-      g_rep_end = p0 + n + 1;
+      g_rep_end[u] = p0 + n + 1;
     }
     o.rows = n + 1;
     o.pos0 = in->pos[0];
@@ -551,16 +591,29 @@ void sample(const comm::DevChannel& ch, const float* logits, int vocab0, const S
     if (v > 0.f) fprintf(stderr, "sample: DSGB10_RELAX=%g DSGB10_RELAX_P lp>=%g maxT=%g tgap=%g norep=%d: one-session drafts accepted near the max (lossy)\n", v, lpmin, relax_maxt, relax_tgap, norep);
     return v;
   }();
+  static const float lpmin_b = [] {
+    const char* e = getenv("DSGB10_RELAX_BATCH_P");
+    return e && atof(e) > 0. ? (float)log(atof(e)) : lpmin;
+  }();
+  static const float relax_b = [] {
+    const char* e = getenv("DSGB10_RELAX_BATCH");
+    if (!e || atoi(e) <= 0) return 0.f;
+    const char* eg = getenv("DSGB10_RELAX_BATCH_GAP");
+    float v = (eg && atof(eg) > 0.) ? (float)atof(eg) : relax;
+    if (!(v > 0.f) && lpmin_b > -INFINITY) v = INFINITY;
+    if (v > 0.f) fprintf(stderr, "sample: DSGB10_RELAX_BATCH=1 gap=%g lp>=%g maxT=%g tgap=%g norep=%d: batch drafts accepted near the max (lossy, per-slot norep)\n", v, lpmin_b, relax_maxt, relax_tgap, norep);
+    return v;
+  }();
   if (kBytes<kMaxRows> > ch.cap) die("sample: %u bytes exceed the channel's %u", kBytes<kMaxRows>, ch.cap);
   if (max_rows == kLowRows)
     attn::launch(k_sample<kLowRows>, dim3(kLowRows), dim3(kThreads), 0, s, true, ch, logits, vocab0, in, ctl, outs, fb,
-                 counter, ss, relax, lpmin, relax_maxt, relax_tgap, norep);
+                 counter, ss, relax, lpmin, relax_maxt, relax_tgap, norep, relax_b, lpmin_b);
   else if (max_rows == kDecodeRows)
     attn::launch(k_sample<kDecodeRows>, dim3(kDecodeRows), dim3(kThreads), 0, s, true, ch, logits, vocab0, in, ctl, outs,
-                 fb, counter, ss, relax, lpmin, relax_maxt, relax_tgap, norep);
+                 fb, counter, ss, relax, lpmin, relax_maxt, relax_tgap, norep, relax_b, lpmin_b);
   else if (max_rows == kMaxRows)
     attn::launch(k_sample<kMaxRows>, dim3(sample_grid<kMaxRows>()), dim3(kThreads), 0, s, true, ch, logits, vocab0, in, ctl,
-                 outs, fb, counter, ss, relax, lpmin, relax_maxt, relax_tgap, norep);
+                 outs, fb, counter, ss, relax, lpmin, relax_maxt, relax_tgap, norep, relax_b, lpmin_b);
   else
     die("sample: max_rows %d (%d, %d or %d)", max_rows, kLowRows, kDecodeRows, kMaxRows);
 }

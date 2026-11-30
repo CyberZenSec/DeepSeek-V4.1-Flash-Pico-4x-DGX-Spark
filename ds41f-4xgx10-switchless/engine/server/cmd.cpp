@@ -691,7 +691,7 @@ std::vector<float> batch_tf_loop(model::Model& m, const Cmd& c, const std::vecto
   for (;;) {
     model::Batch b;
     int ent[model::kMaxRows] = {};  // row r's entry
-    bool any_last = false;
+    bool any_last = false, any_near_end = false;
     for (int k = 0; k < n; ++k) {
       const int rows = std::min(G, e[k].max_new - fed[k]);
       if (rows <= 0) continue;
@@ -708,9 +708,12 @@ std::vector<float> batch_tf_loop(model::Model& m, const Cmd& c, const std::vecto
       }
       fed[k] += rows;
       if (fed[k] == e[k].max_new) any_last = true;
+      if (e[k].max_new - fed[k] < 128) any_near_end = true;
     }
     if (!b.R) break;
-    b.flags = (c.flags & model::kFlagNoHead) ? (any_last ? (c.flags & ~model::kFlagNoHead) : c.flags) : c.flags;
+    uint32_t fl = (c.flags & model::kFlagNoHead) ? (any_last ? (c.flags & ~model::kFlagNoHead) : c.flags) : c.flags;
+    if ((fl & model::kFlagSpecAccept) && !any_near_end) fl &= ~model::kFlagSpecAccept;
+    b.flags = fl;
     b.sink = sink;
     wd.started = now_s();
     const model::SampleOut& o = m.wait(m.launch_batch(b));
@@ -863,13 +866,30 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     b.cfg.max_drafts = std::max(0, std::min(kD, c.spec_drafts));
     b.cfg.gate = c.spec_gate;
     std::copy(c.spec_row_ms, c.spec_row_ms + kD + 1, b.cfg.step_ms);
+    static const bool relax_batch_on = getenv("DSGB10_RELAX_BATCH") && atoi(getenv("DSGB10_RELAX_BATCH")) > 0;
+    static const float relax_bthresh = [] {
+      const char* v = getenv("DSGB10_RELAX_BATCH_THRESH");
+      return v ? (float)atof(v) : -1.f;
+    }();
+    static const float relax_bmaxt = [] {
+      const char* v = getenv("DSGB10_RELAX_MAXT");
+      return v && atof(v) > 0. ? (float)atof(v) : 0.f;
+    }();
+    static const float wide_thresh = [] {
+      const char* v = getenv("DSGB10_WIDE_THRESH");
+      return v ? (float)atof(v) : -1.f;
+    }();
     for (int k = 0; k < n; ++k) {
       b.on[k] = s.on[k] = on_now(k) ? 1 : 0;
       b.slot[k] = e[k].slot, b.sp[k] = e[k].sp, b.cap[k] = cap, b.pos_end[k] = pos_end[k];
       b.token[k] = nx[k].tok[0], b.pos0[k] = nx[k].pos0;
       b.cfg.pos_end = std::max(b.cfg.pos_end, pos_end[k]);
       if (!b.on[k]) continue;
-      b.thresh[k] = rate[k].thresh(c);
+      const bool rb_ok = relax_batch_on && relax_bthresh >= 0.f &&
+                         (!(e[k].sp.temperature > 0.f) || (relax_bmaxt > 0.f && e[k].sp.temperature <= relax_bmaxt));
+      float th = rb_ok ? relax_bthresh : rate[k].thresh(c);
+      if (!rb_ok && S >= wide_s && wide_thresh >= 0.f) th = std::min(th, wide_thresh);
+      b.thresh[k] = th;
       end[k].gate(b.thresh[k]);
       bound = std::max(bound, ahead ? nx[k].pos0 + run_rows[k] + kD : nx[k].pos0 + nx[k].rows - 1);
       lim = std::min(lim, e[k].limit);

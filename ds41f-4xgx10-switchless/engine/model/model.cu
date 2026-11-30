@@ -938,7 +938,8 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   }
   l2pf(4, L, R);
   join(sa);
-  if (wide_ar() && R >= ar_bulk_min(1)) {  // bulk all-reduce + the separate kernels (same bits)
+  const bool attn_bulk = (wide_ar() && R >= ar_bulk_min(1)) || ((size_t)R * kDim * 2 + (size_t)R * ops::kMixStride * 4 > ch.cap);
+  if (attn_bulk) {  // bulk all-reduce + the separate kernels (same bits)
     comm::allreduce_bulk_bf16(ch, part, sub, (size_t)R * kDim, st);
     attn::hc_post(U(sub), U(x), a_post, a_comb, R, U(mid), st);
     attn::hc_pre(U(mid), a_pre, R, nullptr, U(yraw), nullptr, st);
@@ -1271,11 +1272,13 @@ uint64_t Model::Impl::run_step(uint64_t n, int R, int ctx, uint32_t flags, Sink*
   const int slot = (int)(n % ops::kOutSlots);
   CUDA_CHECK(cudaEventRecord(ev_beg[slot], st));
   const bool nh = (flags & kFlagNoHead) != 0;
-  if (opt.graphs && !eager && warm[R][nh]) {
-    CUDA_CHECK(cudaGraphLaunch(graph(R, ctx, nh), st));
+  const bool sa = (flags & kFlagSpecAccept) != 0;
+  const int mode = (nh ? 1 : 0) | (sa ? 2 : 0);
+  if (opt.graphs && !eager && warm[R][mode]) {
+    CUDA_CHECK(cudaGraphLaunch(graph(R, ctx, nh, sa), st));
   } else {
     forward(R, ctx, flags, sink, pos0);
-    warm[R][nh] = true;  // the kernels' one-time setup (smem attributes) has run outside a capture
+    warm[R][mode] = true;  // the kernels' one-time setup (smem attributes) has run outside a capture
   }
   CUDA_CHECK(cudaEventRecord(ev_end[slot], st));
   n_steps = n + 1;
@@ -1335,8 +1338,9 @@ const ops::SampleOut& Model::Impl::wait(uint64_t n) {
   return o;
 }
 
-cudaGraphExec_t Model::Impl::graph(int R, int ctx, bool nohead) {
-  const auto key = std::make_pair(nohead ? -R : R, ctx);
+cudaGraphExec_t Model::Impl::graph(int R, int ctx, bool nohead, bool spec_acc) {
+  const int mode = (nohead ? 1 : 0) | (spec_acc ? 2 : 0);
+  const auto key = std::make_pair(mode * (kMaxRows + 1) + R, ctx);
   const auto it = graphs.find(key);
   if (it != graphs.end()) return it->second;
   cudaGraph_t g;
@@ -1345,7 +1349,7 @@ cudaGraphExec_t Model::Impl::graph(int R, int ctx, bool nohead) {
   // DSGB10_TF_SESSROWS): a wide given step runs what the batch step graph's solo bodies run. Never set in serve.
   static const bool tf_solo = getenv("DSGB10_TF_SOLO") && atoi(getenv("DSGB10_TF_SOLO")) > 0;
   g_xbody = tf_solo && exact_solo() && R > kDecodeRows;
-  forward(R, ctx, nohead ? kFlagNoHead : 0, nullptr, 0);
+  forward(R, ctx, (nohead ? kFlagNoHead : 0) | (spec_acc ? kFlagSpecAccept : 0), nullptr, 0);
   g_xbody = false;
   CUDA_CHECK(cudaStreamEndCapture(st, &g));
   cudaGraphExec_t e;
@@ -1357,7 +1361,13 @@ cudaGraphExec_t Model::Impl::graph(int R, int ctx, bool nohead) {
 
 void Model::Impl::forward(int R, int ctx, uint32_t flags, Sink* sink, int pos0) {
   ops::step_in(in_h, in_ctr, fb, in_d, st);
+  const bool sa = (flags & kFlagSpecAccept) && spec != nullptr;
+  if (sa) mh_on = true;
   forward_rows(R, ctx, flags, sink, pos0);
+  if (sa) {
+    mh_on = false;
+    spec_batch_accept(R);
+  }
   if (flags & kFlagNoHead) {
     ops::stamp_nohead(in_d, out_h, st);
   } else {

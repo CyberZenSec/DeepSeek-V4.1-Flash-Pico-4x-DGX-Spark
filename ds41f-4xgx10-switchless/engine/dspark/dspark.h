@@ -35,7 +35,7 @@ int draft_rows_batch();  // 5..kDraft
 inline int batch_ents() { return 16 / draft_rows_batch(); }             // entries of a narrow pass (the kernels' 16 rows)
 inline int batch_rows() { return batch_ents() * draft_rows_batch(); }  // its rows
 inline constexpr int kMaxAcc = 8;   // positions per accept() call
-inline constexpr int kMaxHidden = 384;  // rows of a main_hidden buffer, at most: a batch spec step's (B3; wide128: 128)
+inline constexpr int kMaxHidden = 480;  // rows of a main_hidden buffer, at most: a batch spec step's (B3; wide128: 128)
 // A batch spec step's draft pass over several entries (Draft::draft_batch, docs/batching.md B3 phase 2a): a pass
 // takes at most kBatchEnts entries, kDraft rows each, within the kernels' 16 rows (dsk::kMaxRows,
 // attn::kMaxDecodeRows); kMaxEnts entries keep an anchor and results (the runner's ops::kMaxSess).
@@ -288,6 +288,8 @@ class Draft {
     const int* slot;   // device [kDraft * n]: each row's session slot
   };
   void enable_batch();
+  // Wave 7A-4: one-pass wide accept over rows [0, rows) of main_hidden into each row's slot[r] at pos[r] (< 0 skipped).
+  void accept_wide(const uint16_t* mh, int rows, const int* pos, const int* slot, cudaStream_t s);
   void draft_batch(const BatchPass& p, cudaStream_t s);
   int* batch_start() const;                      // device [kMaxEnts]: accept()'s start_out + k
   const int* batch_ids(int k) const;             // [6]
