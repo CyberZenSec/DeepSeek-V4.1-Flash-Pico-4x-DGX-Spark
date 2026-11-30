@@ -196,6 +196,9 @@ void hc_pre(const uint16_t* x, const float* pre, int rows, const uint16_t* norm_
 // pdl: a PDL launch (the decode path; the layer runner fuses this with the sublayer's all-reduce).
 void hc_post(const uint16_t* sub, const uint16_t* res, const float* post, const float* comb, int rows, uint16_t* y,
              cudaStream_t s, bool pdl = false);
+// Fused hc_post + hc_pre(norm_w=nullptr): writes both stream y [rows][4][5120] and collapsed y_raw [rows][5120] in one vectorized pass (bit-identical).
+void hc_post_pre(const uint16_t* sub, const uint16_t* res, const float* post, const float* comb, const float* pre,
+                 int rows, uint16_t* y, uint16_t* y_raw, cudaStream_t s, bool pdl = false);
 
 // ---- the fused decode path ----------------------------------------------------------------------
 // A decode or verify step (rows <= kMaxDecodeRows) in few launches, each bit-identical to the kernels above

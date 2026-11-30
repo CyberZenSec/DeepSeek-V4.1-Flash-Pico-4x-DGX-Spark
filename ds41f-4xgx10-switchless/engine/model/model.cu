@@ -891,7 +891,12 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   const int kmax = L < 2 ? 0 : kIdxTopk;
   const int* tk = L < 2 ? nullptr : topk[idx_slot(index_source(L))];
   const attn::Compressed ckv = L < 2 ? attn::Compressed{nullptr, nullptr, 0} : step_ckv(kv_slot(kv_source(L)));
-  attn::sparse_attn(U(q), pos_d, attn::WinBounds{}, R, tab, win, ckv, tk, kmax, w.sink, U(o), 2 + kmax / 64,
+  const int sp_max = 2 + kmax / 64;
+  static const int wide_sp = getenv("DSGB10_WIDE_ATTN_SPLITS") ? atoi(getenv("DSGB10_WIDE_ATTN_SPLITS")) : 1;
+  const int attn_sp = (R > kDecodeRows && wide_sp > 0)
+                          ? (R >= 48 ? 1 : std::max(1, std::min(sp_max, (96 + R - 1) / R)))
+                          : sp_max;
+  attn::sparse_attn(U(q), pos_d, attn::WinBounds{}, R, tab, win, ckv, tk, kmax, w.sink, U(o), attn_sp,
                     attn::AttnScratch{po, pml, kMaxSplits}, st, true);
   // output projections; wo_b is row-parallel: partial sums, all-reduced in fp32 in rank order, then
   // hc_post into mid and the FFN's collapse (by attn_pre) in the same kernel
@@ -939,10 +944,8 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   l2pf(4, L, R);
   join(sa);
   const bool attn_bulk = (wide_ar() && R >= ar_bulk_min(1)) || ((size_t)R * kDim * 2 + (size_t)R * ops::kMixStride * 4 > ch.cap);
-  if (attn_bulk) {  // bulk all-reduce + the separate kernels (same bits)
-    comm::allreduce_bulk_bf16(ch, part, sub, (size_t)R * kDim, st);
-    attn::hc_post(U(sub), U(x), a_post, a_comb, R, U(mid), st);
-    attn::hc_pre(U(mid), a_pre, R, nullptr, U(yraw), nullptr, st);
+  if (attn_bulk) {  // fused bulk all-reduce + hc_post_pre (same bits, zero sub round-trip)
+    ops::allreduce_bulk_hc(ch, part, false, true, R, x, a_post, a_comb, a_pre, mid, yraw, dumps ? sub : nullptr, st);
   } else {
     ops::allreduce_hc(ch, part, false, R, x, a_post, a_comb, a_pre, mid, yraw, dumps ? sub : nullptr, st);
   }
@@ -962,7 +965,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
 // Options::l2pf (kernels/l2pf.cu): while the window's collective (1, 2, 4) or the attention (3) leaves DRAM idle, a
 // paced prefetch into L2 of the weights layer L's step reads next, on sc. It writes nothing the model reads.
 void Model::Impl::l2pf(int win, int L, int R) {
-  if (!sc || L >= opt.n_layers) return;
+  if (!sc || L >= opt.n_layers || R > kDecodeRows) return;
   const LayerW& w = lw[L];
   auto s8 = [](int N, int K) { return (size_t)((N + 31) / 32) * (K / 32); };  // an f8 tensor's scales
   const size_t ix = idx_src(L) ? (size_t)kIdxQ * kQLora : 0;
@@ -1124,15 +1127,15 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   join(sa);  // the mixes
   // the experts' partial sums all-reduced, hc_post into the next block's input, and its collapse
   const bool ffn_bulk = (wide_ar() && R >= ar_bulk_min(0)) || ((size_t)R * kDim * 4 + (size_t)R * ops::kMixStride * 4 > ch.cap);
-  if (ffn_bulk) {  // bulk all-reduce + the separate kernels (same bits)
+  if (ffn_bulk) {  // fused bulk all-reduce + hc_post_pre (DSGB10_WIDE_BF16RS=1: bf16-wire RS like prefill)
     if (wide_ar2()) {
-      comm::allreduce_bulk_f32_bf16(ch, ymoe, sub, (size_t)R * kDim, st);
+      static const bool bf16rs = !getenv("DSGB10_WIDE_BF16RS") || atoi(getenv("DSGB10_WIDE_BF16RS")) != 0;
+      ops::allreduce_bulk_hc(ch, ymoe, true, bf16rs, R, mid, f_post, f_comb, next_pm, x, yraw, dumps ? sub : nullptr, st);
     } else {
       comm::allreduce_bulk_f32(ch, ymoe, ymoe, (size_t)R * kDim, st);
       ops::f32_to_bf16(ymoe, sub, R * kDim, st);
+      attn::hc_post_pre(U(sub), U(mid), f_post, f_comb, next_pm, R, U(x), U(yraw), st);
     }
-    attn::hc_post(U(sub), U(mid), f_post, f_comb, R, U(x), st);
-    attn::hc_pre(U(x), next_pm, R, nullptr, U(yraw), nullptr, st);
   } else {
     ops::allreduce_hc(ch, ymoe, true, R, mid, f_post, f_comb, next_pm, x, yraw, dumps ? sub : nullptr, st);
   }
@@ -1592,7 +1595,7 @@ void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int p
     attention(L, R, ctx, dumps, sub_in, sink, pos0);
     ffn(L, R, dumps, sink, pos0);
   }
-  if (sc) join(sc);
+  if (sc && R <= kDecodeRows) join(sc);
   // final norm (fused into the vocab-split head; yraw is the final collapse) and the sampling
   if (dumps) {
     dsk::rmsnorm(yraw, norm_w, R, kDim, kNormEps, hfin, nullptr, nullptr, st);

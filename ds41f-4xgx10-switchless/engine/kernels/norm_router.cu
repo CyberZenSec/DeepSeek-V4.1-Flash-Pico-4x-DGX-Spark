@@ -109,6 +109,91 @@ __global__ void __launch_bounds__(1024) k_router_topk_oea(const float* __restric
   }
 }
 
+// Multi-CTA OEA router for wide steps (M > 32): 1 warp per row across all SMs, bit-identical to k_router_topk_oea.
+__device__ uint32_t g_oea_cmask[16];
+
+__global__ void k_oea_zero() {
+  if (threadIdx.x < 16) g_oea_cmask[threadIdx.x] = 0u;
+}
+
+__global__ void __launch_bounds__(128) k_oea_pass1(const float* __restrict__ logits, const float* __restrict__ bias,
+                                                   int E, int M, float route_scale, int k0, const int* sess,
+                                                   const int* rows) {
+  const bool multi = !sess || sess[min(max(*rows, 1), M) - 1] != sess[0];
+  if (!multi) return;
+  const int r = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  const int lane = threadIdx.x & 31;
+  if (r >= M) return;
+  int id;
+  float w;
+  router_row(logits + (size_t)r * E, bias, E, route_scale, id, w);
+  if (lane < k0) atomicOr(&g_oea_cmask[id >> 5], 1u << (id & 31));
+}
+
+__global__ void __launch_bounds__(128) k_oea_pass2(const float* __restrict__ logits, const float* __restrict__ bias,
+                                                   int E, int M, int* __restrict__ idx, float* __restrict__ wts,
+                                                   float route_scale, int k0, int kp, const int* sess,
+                                                   const int* rows, float prune_tau, int prune_min_k, int core_only) {
+  __shared__ uint32_t cmask[16];
+  const int tid = threadIdx.x, lane = tid & 31;
+  if (tid < 16) cmask[tid] = g_oea_cmask[tid];
+  __syncthreads();
+  pdl_launch_dependents();
+  const int r = (blockIdx.x * blockDim.x + tid) >> 5;
+  if (r >= M) return;
+  const bool multi = !sess || sess[min(max(*rows, 1), M) - 1] != sess[0];
+  int id;
+  float w;
+  if (multi) router_row_oea(logits + (size_t)r * E, bias, E, route_scale, cmask, k0, kp, id, w);
+  else router_row(logits + (size_t)r * E, bias, E, route_scale, id, w);
+  const bool do_prune = (prune_tau > 0.f && prune_min_k < kTopK) || (core_only > 0 && multi);
+  if (do_prune) {
+    float allw[kTopK];
+    int allid[kTopK];
+#pragma unroll
+    for (int k = 0; k < kTopK; ++k) {
+      allw[k] = __shfl_sync(0xffffffffu, w, k);
+      allid[k] = __shfl_sync(0xffffffffu, id, k);
+    }
+    if (lane < kTopK) {
+      float tot = 0.f;
+#pragma unroll
+      for (int k = 0; k < kTopK; ++k) tot += allw[k];
+      const float thresh = prune_tau * tot;
+      float ksum = 0.f;
+      bool keep_me = false;
+#pragma unroll
+      for (int k = 0; k < kTopK; ++k) {
+        int rkj = 0;
+#pragma unroll
+        for (int j = 0; j < kTopK; ++j)
+          if (allw[j] > allw[k] || (allw[j] == allw[k] && j < k)) ++rkj;
+        const int ek = allid[k];
+        const bool in_core = (ek >= 0 && ek < E) && ((cmask[ek >> 5] >> (ek & 31)) & 1u);
+        bool kp_k = true;
+        if (core_only >= 2 && multi) {
+          kp_k = in_core && ((rkj < prune_min_k) || (allw[k] >= thresh));
+        } else if (core_only == 1 && multi) {
+          kp_k = (rkj < prune_min_k) || (in_core && allw[k] >= thresh);
+        } else {
+          kp_k = (rkj < prune_min_k) || (allw[k] >= thresh);
+        }
+        if (kp_k) ksum += allw[k];
+        if (k == lane) keep_me = kp_k;
+      }
+      if (keep_me) {
+        idx[r * kTopK + lane] = id;
+        wts[r * kTopK + lane] = ksum > 0.f ? w * (tot / ksum) : w;
+      } else {
+        idx[r * kTopK + lane] = -1;
+        wts[r * kTopK + lane] = 0.f;
+      }
+    }
+  } else {
+    if (lane < kTopK) idx[r * kTopK + lane] = id, wts[r * kTopK + lane] = w;
+  }
+}
+
 }  // namespace
 
 void router_topk_oea(const float* logits, const float* bias, int M, int E, int* idx, float* wts, float route_scale, int k0,
@@ -129,8 +214,17 @@ void router_topk_oea(const float* logits, const float* bias, int M, int E, int* 
     }
     return Wp{t, mk, co};
   }();
-  launch_pdl(k_router_topk_oea, dim3(1), dim3(1024), 0, st, true, logits, bias, E, M, idx, wts, route_scale, k0, kp,
-             sess, rows, wp.tau, wp.min_k, wp.core_only);
+  if (M > 32) {
+    const dim3 grid((M + 3) / 4);
+    k_oea_zero<<<1, 32, 0, st>>>();
+    k_oea_pass1<<<grid, 128, 0, st>>>(logits, bias, E, M, route_scale, k0, sess, rows);
+    launch_pdl(k_oea_pass2, grid, dim3(128), 0, st, true, logits, bias, E, M, idx, wts, route_scale, k0, kp,
+               sess, rows, wp.tau, wp.min_k, wp.core_only);
+    CUDA_CHECK(cudaGetLastError());
+  } else {
+    launch_pdl(k_router_topk_oea, dim3(1), dim3(1024), 0, st, true, logits, bias, E, M, idx, wts, route_scale, k0, kp,
+               sess, rows, wp.tau, wp.min_k, wp.core_only);
+  }
 }
 
 void rmsnorm(const __nv_bfloat16* x, const __nv_bfloat16* w, int M, int D, float eps, __nv_bfloat16* y, uint8_t* q,

@@ -180,6 +180,57 @@ __global__ void __launch_bounds__(kThreads) allreduce_bulk_f32_bf16_kernel(DevCh
   finish_grid(ch, s0 + 2 * nchunks - 1);
 }
 
+// Bulk all-reduce: fp32 input converted to bf16 into send_buf before RS (half RS wire traffic, 1 chunk <= 4 MiB).
+__global__ void __launch_bounds__(kThreads) allreduce_bulk_f32_bf16_wire_kernel(DevChannel ch, const float4* in,
+                                                                                uint4* out, size_t nbytes,
+                                                                                uint32_t chunk) {
+  static_assert(kSlots >= 3, "the pipelined bulk all-reduce needs three buffer sets");
+  const uint64_t s0 = next_seq(ch);
+  const uint32_t t0 = blockIdx.x * blockDim.x + threadIdx.x, stride = gridDim.x * blockDim.x;
+  const size_t nchunks = (nbytes + chunk - 1) / chunk;
+  auto len = [&](size_t i) { return (uint32_t)(nbytes - i * chunk < chunk ? nbytes - i * chunk : chunk); };
+  auto scatter = [&](size_t i, uint64_t s) {
+    const uint32_t chunks = len(i) / 16;  // 8 bf16 elements = 2 float4s per unit
+    const float4* fin = in + i * (size_t)(chunk / 8);
+    uint4* sb = (uint4*)send_buf(ch, s);
+    for (uint32_t j = t0; j < chunks; j += stride) {
+      const float4 a = fin[2 * j], b = fin[2 * j + 1];
+      const __nv_bfloat162 b0 = __floats2bfloat162_rn(a.x, a.y);
+      const __nv_bfloat162 b1 = __floats2bfloat162_rn(a.z, a.w);
+      const __nv_bfloat162 b2 = __floats2bfloat162_rn(b.x, b.y);
+      const __nv_bfloat162 b3 = __floats2bfloat162_rn(b.z, b.w);
+      sb[j] = make_uint4(*(const uint32_t*)&b0, *(const uint32_t*)&b1, *(const uint32_t*)&b2, *(const uint32_t*)&b3);
+    }
+    post_grid(ch, s, len(i), kOpReduceScatter);
+  };
+  auto reduce = [&](size_t i, uint64_t s) {
+    const uint32_t qchunks = len(i) / 64;
+    wait_all(ch, s);
+    uint4* red = (uint4*)send_buf(ch, s + 1);
+    const size_t qoff = (size_t)ch.rank * qchunks * 16;
+    for (uint32_t j = t0; j < qchunks; j += stride) red[j] = reduce16<true>(ch, s, qoff + (size_t)j * 16);
+    post_grid(ch, s + 1, len(i) / 4);
+  };
+  auto gather = [&](size_t i, uint64_t s) {
+    const uint32_t qchunks = len(i) / 64;
+    uint4* cout = out + i * (size_t)(chunk / 16);
+    for (int k = 0; k < kRanks; k++) {
+      const uint8_t* p = src(ch, s + 1, k);
+      for (uint32_t j = t0; j < qchunks; j += stride) cout[(size_t)k * qchunks + j] = ld_cv16(p + (size_t)j * 16);
+    }
+  };
+  scatter(0, s0);
+  reduce(0, s0);
+  for (size_t i = 0; i < nchunks; i++) {
+    const uint64_t s = s0 + 2 * i;
+    wait_all(ch, s + 1);
+    if (i + 1 < nchunks) scatter(i + 1, s + 2);
+    gather(i, s);
+    if (i + 1 < nchunks) reduce(i + 1, s + 2);
+  }
+  finish_grid(ch, s0 + 2 * nchunks - 1);
+}
+
 __global__ void __launch_bounds__(kThreads) allgather_kernel(DevChannel ch, const uint4* in, uint4* out, uint32_t nbytes) {
   const uint64_t s = next_seq(ch);
   uint4* sb = (uint4*)send_buf(ch, s);
@@ -510,6 +561,16 @@ void allreduce_bulk_f32_bf16(const DevChannel& ch, const float* in, __nv_bfloat1
   const uint32_t chunk = ch.cap & ~127u;
   blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
   allreduce_bulk_f32_bf16_kernel<<<blocks, kThreads, 0, st>>>(ch, (const uint4*)in, (uint2*)out, bytes, chunk);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void allreduce_bulk_f32_bf16_wire(const DevChannel& ch, const float* in, __nv_bfloat16* out, size_t n, cudaStream_t st,
+                                  int blocks) {
+  const size_t bytes = n * 2;
+  if (bytes % 64 || !bytes) die("comm: bulk all-reduce bf16-wire of %zu bytes (a multiple of 64)", bytes);
+  const uint32_t chunk = ch.cap & ~63u;
+  blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
+  allreduce_bulk_f32_bf16_wire_kernel<<<blocks, kThreads, 0, st>>>(ch, (const float4*)in, (uint4*)out, bytes, chunk);
   CUDA_CHECK(cudaGetLastError());
 }
 

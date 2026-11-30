@@ -131,6 +131,7 @@ __global__ void __launch_bounds__(128) attn_kernel(AttnArgs a) {
       }
       kvalid[key] = my_kp >= 0;
     }
+    if (blk >= a.nwin && __syncthreads_count(lane < 16 && my_kp >= 0) == 0) continue;
     if (blk < a.nwin) {  // e4m3 x ue8m0 per 32: lane holds elements 16 lane .. +15
       uint4 c[16];
       uint32_t e[16];

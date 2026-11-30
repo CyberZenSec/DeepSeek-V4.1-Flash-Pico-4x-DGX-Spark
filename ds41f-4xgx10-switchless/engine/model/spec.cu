@@ -292,62 +292,92 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
   }
   if (k < ops::kMaxSess) sn[k] = on ? n : -1;
   __syncthreads();
-  // night T2/T4: a row budget across the entries: while the rows exceed it, drop the draft with the least
-  // survival among the entries' last kept drafts (survival falls along a session's drafts, so this keeps the
-  // drafts with the most expected tokens). Ties: the higher entry. Every rank computes the same.
-  if (k == 0 && in->rbudget > 0) {
-    int rows = 0;
-    for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q)
-      if (sn[q] >= 0) rows += 1 + sn[q];
-    while (rows > in->rbudget) {
-      int bq = -1;
-      float bv = 2.f;
+  // Parallel 64-thread budget + wide-gate trimming (bit-identical tie-breaking: smallest survival, ties -> higher q).
+  __shared__ float sw_v[2];
+  __shared__ int sw_q[2];
+  __shared__ int s_rows, s_best_step;
+  __shared__ uint8_t s_drop[kMaxRows];
+  if (in->rbudget > 0) {
+    const int warp = k >> 5, lane = k & 31;
+    auto par_low = [&](float& out_v) -> int {
+      float bv = (on && sn[k] > 0) ? ssv[k][sn[k] - 1] : 3.f;
+      int bq = (on && sn[k] > 0) ? k : -1;
+#pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+        const int oq = __shfl_xor_sync(0xffffffffu, bq, off);
+        if (oq >= 0 && (bq < 0 || ov < bv || (ov == bv && oq > bq))) bv = ov, bq = oq;
+      }
+      if (lane == 0) sw_v[warp] = bv, sw_q[warp] = bq;
+      __syncthreads();
+      float rv = sw_v[0];
+      int rq = sw_q[0];
+      if (sw_q[1] >= 0 && (rq < 0 || sw_v[1] < rv || (sw_v[1] == rv && sw_q[1] > rq))) rv = sw_v[1], rq = sw_q[1];
+      __syncthreads();
+      out_v = rv;
+      return rq;
+    };
+    if (k == 0) {
+      int r = 0;
       for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q)
-        if (sn[q] > 0 && ssv[q][sn[q] - 1] <= bv) bv = ssv[q][sn[q] - 1], bq = q;
-      if (bq < 0) break;
-      --sn[bq], --rows;
+        if (sn[q] >= 0) r += 1 + sn[q];
+      s_rows = r;
     }
-    // wide64 (docs/wide64.md): past kDecodeRows rows the gate picks by expected tokens per ms (in->wcost's step
-    // model, by the bucket's rows). It trims the lowest-survival last drafts one at a time (drafts below wsmin go
-    // first, unconditionally) and keeps the best point of that order from the full step down to kDecodeRows rows,
-    // so a step goes wide only when its drafts pay for the wide body. Lossless: only which drafts are verified.
-    if (in->rbudget > kDecodeRows && rows > kDecodeRows) {
+    __syncthreads();
+    while (s_rows > in->rbudget) {
+      float v = 3.f;
+      const int q = par_low(v);
+      if (q < 0) break;
+      if (k == 0) --sn[q], --s_rows;
+      __syncthreads();
+    }
+    if (in->rbudget > kDecodeRows && s_rows > kDecodeRows) {
       auto cost = [&](int R) {
         return R <= kDecodeRows ? in->wcost[0] + in->wcost[1] * R
                                 : in->wcost[2] + in->wcost[3] * ops::spec_body_rows(R);
       };
-      auto low = [&](float* v) {  // the entry whose last kept draft has the least survival (ties: the higher entry)
-        int bq = -1;
-        float bv = 2.f;
+      __shared__ float s_etok;
+      if (k == 0) {
+        float et = 0.f;
         for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q)
-          if (sn[q] > 0 && ssv[q][sn[q] - 1] <= bv) bv = ssv[q][sn[q] - 1], bq = q;
-        *v = bv;
-        return bq;
-      };
-      float etok = 0.f;  // expected tokens: each entry's bonus, plus the survival of every kept draft
-      for (int q = 0; q < ops::kMaxSess && q < in->nsess; ++q)
-        if (sn[q] >= 0) {
-          etok += 1.f;
-          for (int j = 0; j < sn[q]; ++j) etok += ssv[q][j];
-        }
-      for (float v; rows > kDecodeRows;) {  // drafts below wsmin never take a row past 16
-        const int q = low(&v);
+          if (sn[q] >= 0) {
+            et += 1.f;
+            for (int j = 0; j < sn[q]; ++j) et += ssv[q][j];
+          }
+        s_etok = et;
+      }
+      __syncthreads();
+      while (s_rows > kDecodeRows) {
+        float v = 3.f;
+        const int q = par_low(v);
         if (q < 0 || v >= in->wsmin) break;
-        --sn[q], --rows, etok -= v;
+        if (k == 0) --sn[q], --s_rows, s_etok -= v;
+        __syncthreads();
       }
-      int keep[ops::kMaxSess];
-      for (int q = 0; q < ops::kMaxSess; ++q) keep[q] = sn[q];
-      float best = etok / cost(rows);
-      for (float v; rows > kDecodeRows;) {
-        const int q = low(&v);
+      const int start_n = k < ops::kMaxSess ? sn[k] : -1;
+      float best = s_etok / cost(s_rows);
+      int step = 0, best_step = 0;
+      while (s_rows > kDecodeRows) {
+        float v = 3.f;
+        const int q = par_low(v);
         if (q < 0) break;
-        --sn[q], --rows, etok -= v;
-        if (etok / cost(rows) > best) {
-          best = etok / cost(rows);
-          for (int k2 = 0; k2 < ops::kMaxSess; ++k2) keep[k2] = sn[k2];
+        if (k == 0) {
+          --sn[q], --s_rows, s_etok -= v;
+          s_drop[step] = (uint8_t)q;
+          const float r = s_etok / cost(s_rows);
+          if (r > best) best = r, best_step = step + 1;
         }
+        ++step;
+        __syncthreads();
       }
-      for (int q = 0; q < ops::kMaxSess; ++q) sn[q] = keep[q];
+      if (k == 0) s_best_step = best_step;
+      __syncthreads();
+      if (k < ops::kMaxSess && start_n >= 0) {
+        int d = 0;
+        const int bs = s_best_step;
+        for (int i = 0; i < bs; ++i) d += (s_drop[i] == k);
+        sn[k] = start_n - d;
+      }
     }
   }
   __syncthreads();
@@ -360,7 +390,7 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
   s.next_rows = 1 + n;
   s.next_pos0 = P;
   s.next_tok[0] = s.bonus;
-  for (int j = 1; j < kMaxRows; ++j) s.next_tok[j] = j <= n ? drafts[j - 1] : 0;
+  for (int j = 1; j < ops::kSessTok; ++j) s.next_tok[j] = j <= n ? drafts[j - 1] : 0;
   o.next_srows[k] = 1 + n;
   o.next_spos0[k] = P;
   for (int j = 0; j < ops::kSessTok; ++j) o.next_stok[k][j] = s.next_tok[j];
@@ -631,7 +661,7 @@ class RingComm final : public dspark::Comm {
       else
         comm::allreduce_bf16(ch_, static_cast<const bf16*>(src), reinterpret_cast<bf16*>(dst), n, s);
     } else if (n * 4 > ch_.cap || (war && n >= (size_t)32 * dspark::kDim)) {
-      comm::allreduce_bulk_f32_bf16(ch_, static_cast<const float*>(src), reinterpret_cast<bf16*>(dst), n, s);
+      comm::allreduce_bulk_f32_bf16_wire(ch_, static_cast<const float*>(src), reinterpret_cast<bf16*>(dst), n, s);
     } else {
       comm::allreduce_f32(ch_, static_cast<const float*>(src), f32_, n, s);
       ops::f32_to_bf16(f32_, reinterpret_cast<bf16*>(dst), (int)n, s);

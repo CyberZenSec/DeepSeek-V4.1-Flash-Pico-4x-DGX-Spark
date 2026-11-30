@@ -36,6 +36,10 @@ void allreduce_bulk_f32(const DevChannel& ch, const float* in, float* out, size_
 // afterwards. n * 4 must be a multiple of 128; in and out must not overlap.
 void allreduce_bulk_f32_bf16(const DevChannel& ch, const float* in, __nv_bfloat16* out, size_t n, cudaStream_t st,
                              int blocks = 16);
+// Bulk all-reduce of fp32 input to bf16 output with bf16-wire reduce-scatter (rounds input to bf16 before RS,
+// halving RS wire traffic and fitting up to ~409 wide rows in a single chunk).
+void allreduce_bulk_f32_bf16_wire(const DevChannel& ch, const float* in, __nv_bfloat16* out, size_t n, cudaStream_t st,
+                                  int blocks = 32);
 
 // Reduce-scatter of any size: in has n elements on every rank, four quarters (quarter k for rank k),
 // out gets this rank's quarter summed as reduce_scatter_bf16/f32 does (bit-identical). Pipelined one
