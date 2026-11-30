@@ -113,6 +113,7 @@ case "$PROFILE" in
       "--setenv" "DSGB10_PF_ATTN32=1"
       "--setenv" "DSGB10_PF_MOE_AT=0"
       "--setenv" "DSGB10_DRAFT_DYN=5"
+      "--setenv" "DSGB10_WIDE_BF16RS=0"
     )
     ;;
   *)
