@@ -183,6 +183,9 @@ void gemv_fp8w_f32(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_
 // 4, K a multiple of 128 * wk. Each output is gemv_fp8w_f32's with the same wk on the same weight values.
 void gemv_fp4w_f32(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, float* yf,
                    GemvCfg cfg, cudaStream_t st);
+// Wave 10A: Single-read tiled MXFP4-weight x BF16-act -> fp32 GEMM (for w_.head4 across M = 1..576).
+void gemm_fp4w_f32_p(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, float* yf,
+                     cudaStream_t st);
 // Wave 4C (DSGB10_DEC_FP4): MSE-optimal FP8-L1 -> MXFP4-L3 quantizer + MXFP8xMXFP4 decode GEMVs (M <= kLowRows).
 void quant_fp8_to_mxf4_l3(const uint8_t* W8, const uint8_t* S8, uint8_t* W4, uint8_t* S4, int N, int K,
                           cudaStream_t st);

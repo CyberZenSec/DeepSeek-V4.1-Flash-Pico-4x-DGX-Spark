@@ -357,6 +357,7 @@ class Draft {
   float cpl_cf_[2] = {1.f, 0.f}, cpl_cfb_[2] = {1.f, 0.f};  // couple: the gate's logit for coupled drafts, A lg + B
   bool cpl_cf_on_ = false, cpl_cfb_on_ = false;
   float cf_tail_[2] = {1.f, 0.f};  // blk7 (DSGB10_CF_TAIL): the gate's logit of drafts past the MLP's depths, A c + B
+  bool solo_fp8_dense_ = false;    // Wave 10A (DSGB10_DRAFT_FP4 bit 5): keep solo draft() dense in FP8, batch in MXFP4
   Buf* b_;
   int* ids_;
   float* conf_;
