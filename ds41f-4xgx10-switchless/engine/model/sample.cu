@@ -151,13 +151,14 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
   const float T = sp.temperature;                                                                           \
   const bool greedy = !(T > 0.f);                                                                           \
   const float invT = greedy ? 1.f : 1.f / T;                                                                \
-  const int top_k = sp.top_k > 0 ? (sp.top_k & (kSampGumbel - 1)) : 0; /* couple: the bit is not a top-k */ \
+  const int top_k = sp.top_k > 0 ? (sp.top_k & (kSampExact - 1)) : 0; /* couple+exact: flag bits are not top-k */ \
   const bool gum = !greedy && sp.top_k > 0 && (sp.top_k & kSampGumbel) != 0;                                \
+  const bool force_exact = sp.top_k > 0 && (sp.top_k & kSampExact) != 0;                                    \
   const bool trunc = !greedy && (top_k > 0 || sp.top_p < 1.f);                                              \
   const int n_top = min(max(sp.n_top, 0), kTopLogprobs);                                                    \
   const bool cand = trunc || n_top > 0;                                                                     \
   const int pos = in->pos[b];                                                                               \
-  (void)n_top, (void)cand, (void)pos, (void)trunc, (void)gum, (void)top_k;
+  (void)n_top, (void)cand, (void)pos, (void)trunc, (void)gum, (void)top_k, (void)force_exact;
   for (int j = 0; j < PER; ++j) {
   const int b = blockIdx.x + j * G;
   ROW_PARAMS
@@ -257,7 +258,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       float dl = -INFINITY;
       const bool is_batch = in->sbatch != 0;
       const float eff_relax = is_batch ? relax_b : relax;
-      const bool relax_row = eff_relax > 0.f && (greedy || (relax_maxt > 0.f && T <= relax_maxt));
+      const bool relax_row = !force_exact && eff_relax > 0.f && (greedy || (relax_maxt > 0.f && T <= relax_maxt));
       const bool has_next_draft = b + 1 < R && (!is_batch || in->sess[b + 1] == in->sess[b]);
       if (relax_row && ss && in->spec == kSpecVerify && has_next_draft) {
         const int d = in->tokens[b + 1];
@@ -393,7 +394,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       const bool is_batch = in->sbatch != 0;
       const float eff_relax = is_batch ? relax_b : relax;
       const float eff_lpmin = is_batch ? lpmin_b : lpmin;
-      const bool relax_row = eff_relax > 0.f && (greedy || (relax_maxt > 0.f && T <= relax_maxt));
+      const bool relax_row = !force_exact && eff_relax > 0.f && (greedy || (relax_maxt > 0.f && T <= relax_maxt));
       const bool has_next_draft = b + 1 < R && (!is_batch || in->sess[b + 1] == in->sess[b]);
       if (relax_row && has_next_draft && (!greedy || tok == Mi)) {
         float D = -INFINITY;

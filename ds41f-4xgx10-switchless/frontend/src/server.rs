@@ -1407,7 +1407,8 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         flags: FLAG_KEEP
             | if p.seed.is_some() { FLAG_SEED } else { 0 }
             | if p.logprobs { FLAG_LOGPROBS } else { 0 }
-            | if prediction.is_empty() { 0 } else { crate::protocol::FLAG_PREDICTION },
+            | if prediction.is_empty() { 0 } else { crate::protocol::FLAG_PREDICTION }
+            | if p.json_mode { crate::protocol::FLAG_EXACT } else { 0 },
         n_top_logprobs: if p.logprobs { p.top_logprobs } else { 0 },
         prefix_hint: plan.reused as u32,
         stop_ids: stop_ids.clone(),
@@ -1601,7 +1602,8 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         flags: FLAG_KEEP
             | crate::protocol::FLAG_IMAGES
             | if p.seed.is_some() { FLAG_SEED } else { 0 }
-            | if p.logprobs { FLAG_LOGPROBS } else { 0 },
+            | if p.logprobs { FLAG_LOGPROBS } else { 0 }
+            | if p.json_mode { crate::protocol::FLAG_EXACT } else { 0 },
         n_top_logprobs: if p.logprobs { p.top_logprobs } else { 0 },
         prefix_hint: plan.reused as u32,
         stop_ids: stop_ids.clone(),

@@ -38,6 +38,7 @@ static_assert(kSessTok <= kMaxSessRows, "a session's spec rows fit its rows of a
 // tokens today's sampler keeps (noise hashed from seed, position and token id, as the untruncated sampler's), and its
 // drafts may be coupled (DSGB10_GCOUPLE, dspark.h). Never set unless DSGB10_GSAMPLE is: every path is then today's.
 constexpr int32_t kSampGumbel = 1 << 30;
+constexpr int32_t kSampExact = 1 << 29;  // Wave 11: disable RELAX_P (e.g. structured JSON response_format)
 // Copy drafts (DSGB10_COPY, docs/copy.md): the host's predicted tokens for entries of a batch verify step, by
 // position. Window w says "entry ent's token at position pos0 + j is copy_tok[off + j]", j < n; [0] is a token the
 // host knows. The device uses a window when the entry's first row (its real token, at a position inside the window)
