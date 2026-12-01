@@ -333,8 +333,8 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   ctl_h = halloc<uint64_t>(2);
   ctl_h[0] = ctl_h[1] = 0;
   samp_ctr = dalloc<uint32_t>(1);
-  dsml_state = dalloc<int32_t>(2 * kMaxUnits);
-  CUDA_CHECK(cudaMemset(dsml_state, 0xff, (size_t)2 * kMaxUnits * sizeof(int32_t)));
+  dsml_state = dalloc<int32_t>(4 * kMaxUnits);
+  CUDA_CHECK(cudaMemset(dsml_state, 0xff, (size_t)4 * kMaxUnits * sizeof(int32_t)));
   for (auto& e : ev_beg) CUDA_CHECK(cudaEventCreate(&e));
   for (auto& e : ev_end) CUDA_CHECK(cudaEventCreate(&e));
   for (auto& e : ev_pf) CUDA_CHECK(cudaEventCreate(&e));
@@ -1133,7 +1133,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
     }();
     if (oea.first > 0)
       dsk::router_topk_oea(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, oea.first, oea.second, st, osess,
-                           &in_d->rows);
+                           &in_d->rows, in_d->tokens, in_d->pos, in_d->slot, dsml_state, kMaxUnits);
     else
       dsk::router_topk(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, st);
     dsk::moe_rows(yq, ys, R, ridx, rwts, w.moe, moe_pws, ymoe, st, wide_gq());
@@ -1159,7 +1159,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
     }();
     if (oea.first > 0)
       dsk::router_topk_oea(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, oea.first, oea.second, st, osess,
-                           &in_d->rows);
+                           &in_d->rows, in_d->tokens, in_d->pos, in_d->slot, dsml_state, kMaxUnits);
     else
       dsk::router_topk(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, st);
     static const int wide_pipe = [] {

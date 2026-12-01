@@ -171,7 +171,7 @@ struct Model::Impl {
   ops::SampleOut* out_h;     // pinned ring [kOutSlots]
   uint64_t* ctl_h;           // pinned [2]: rank 0's 128-bit control word (lo, hi)
   uint32_t* samp_ctr;        // device: the sampler's completion count
-  int32_t* dsml_state = nullptr;  // device [2 * kMaxUnits]: per-slot active DSML (pos, tok) for exact tool calls
+  int32_t* dsml_state = nullptr;  // device [4 * kMaxUnits]: per-slot DSML [0..2U) & <think> [2U..4U) (pos, tok) for exact tool/reasoning calls
   uint64_t n_steps = 0;      // launched
   int pos_stride = 1;        // Model::set_pos_stride (bench)
   int pos_group = 1;         // its runs of consecutive rows

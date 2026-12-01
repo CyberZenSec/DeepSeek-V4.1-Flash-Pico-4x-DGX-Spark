@@ -231,7 +231,9 @@ void router_topk(const float* logits, const float* bias, int M, int E, int* idx,
 // wide64: the same with batch-aware re-routing (moe_routed's DSGB10_OEA): every row keeps its top k0, its other
 // picks prefer the step's core (the union of every row's top k0) among its top kp. One CTA. Lossy.
 void router_topk_oea(const float* logits, const float* bias, int M, int E, int* idx, float* wts, float route_scale, int k0,
-                     int kp, cudaStream_t st, const int* sess = nullptr, const int* rows = nullptr);
+                     int kp, cudaStream_t st, const int* sess = nullptr, const int* rows = nullptr,
+                     const int32_t* tok = nullptr, const int32_t* pos = nullptr, const int32_t* slot = nullptr,
+                     const int32_t* state = nullptr, int max_units = 0);
 // exact: sess / rows as moe_routed's oea_sess / oea_rows: a step of one session's rows gets router_topk's selection.
 
 // ---- MoE (routed MXFP4 experts + FP8 shared expert), per rank at TP=4: dim 5120, 576 intermediate
