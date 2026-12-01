@@ -127,7 +127,8 @@ __global__ void kv_write_sets_kernel(KvSets a, const int* count, const int* pos0
 }
 
 __global__ void kv_write_packed_kernel(const uint16_t* kv_pre, const uint16_t* norm_w, const int* pos,
-                                       const float2* table, uint8_t* lin_kv, uint8_t* lin_sc, Window ring, int rows) {
+                                       const float2* table, uint8_t* lin_kv, uint8_t* lin_sc, Window ring, int rows,
+                                       const int* seg_len) {
   int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
   if (row >= rows) return;
   float nw[16];
@@ -172,11 +173,13 @@ __global__ void kv_write_packed_kernel(const uint16_t* kv_pre, const uint16_t* n
   // 1. Linear packed buffer at slot = row
   *reinterpret_cast<uint4*>(lin_kv + (size_t)row * kHead + lane * 16) = qv;
   if ((lane & 1) == 0) lin_sc[(size_t)row * 16 + lane / 2] = scb;
-  // 2. Persistent session ring at slot = (p - rw.base) & rw.mask
-  const Window rw = win_at(ring, row);
-  const int rslot = (p - rw.base) & rw.mask;
-  *reinterpret_cast<uint4*>(rw.kv + (size_t)rslot * kHead + lane * 16) = qv;
-  if ((lane & 1) == 0) rw.sc[(size_t)rslot * 16 + lane / 2] = scb;
+  // 2. Persistent session ring at slot = (p - rw.base) & rw.mask (only tail <= kRing positions to avoid wrap race)
+  if (!seg_len || (seg_len[row] - p) <= kRing) {
+    const Window rw = win_at(ring, row);
+    const int rslot = (p - rw.base) & rw.mask;
+    *reinterpret_cast<uint4*>(rw.kv + (size_t)rslot * kHead + lane * 16) = qv;
+    if ((lane & 1) == 0) rw.sc[(size_t)rslot * 16 + lane / 2] = scb;
+  }
 }
 
 __global__ void kv_write_sets_n_kernel(KvSets a, int rows, const int* pos, const float2* table) {
@@ -305,10 +308,10 @@ void kv_write_sets_n(const KvSets& sets, int rows, const int* pos, const float2*
 }
 
 void kv_write_packed(const uint16_t* kv_pre, const uint16_t* norm_w, const int* pos, const float2* table,
-                     uint8_t* lin_kv, uint8_t* lin_sc, Window ring, int rows, cudaStream_t s) {
+                     uint8_t* lin_kv, uint8_t* lin_sc, Window ring, int rows, cudaStream_t s, const int* seg_len) {
   if (rows <= 0) return;
   check_slots(ring, "kv_write_packed");
-  kv_write_packed_kernel<<<(rows + 3) / 4, 128, 0, s>>>(kv_pre, norm_w, pos, table, lin_kv, lin_sc, ring, rows);
+  kv_write_packed_kernel<<<(rows + 3) / 4, 128, 0, s>>>(kv_pre, norm_w, pos, table, lin_kv, lin_sc, ring, rows, seg_len);
   CUDA_CHECK(cudaGetLastError());
 }
 

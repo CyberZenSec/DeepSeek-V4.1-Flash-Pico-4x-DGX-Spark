@@ -285,7 +285,8 @@ void kv_write_sets_n(const KvSets& sets, int rows, const int* pos, const float2*
 // Wave 7B-1: packed multi-session kv_write: writes quantized fp8 KV to BOTH linear buffer (slot = row)
 // and each row's persistent session ring buffer (slot = pos[row] & ring.mask in unit ring.slot[row]).
 void kv_write_packed(const uint16_t* kv_pre, const uint16_t* norm_w, const int* pos, const float2* table,
-                     uint8_t* lin_kv, uint8_t* lin_sc, Window ring, int rows, cudaStream_t s);
+                     uint8_t* lin_kv, uint8_t* lin_sc, Window ring, int rows, cudaStream_t s,
+                     const int* seg_len = nullptr);
 // One selection's output: the top kmax (positions, or pool blocks) and their keys, rows `stride` apart.
 struct IndexSel {
   int kmax = 0;

@@ -87,7 +87,7 @@ struct Prefill {
   uint8_t *lin_kv, *lin_sc;  // one layer's window: up to 127 positions before the chunk, then the chunk
   int *tok, *pos, *ridx, *counters, *topk_mine, *topk[kIdxSlots], *pool;
   // Wave 7B-1: packed multi-session prefill metadata (< 160 KB total)
-  int *seg_base = nullptr, *slot_d = nullptr, *acc_pos_d = nullptr, *acc_slot_d = nullptr;
+  int *seg_base = nullptr, *seg_len = nullptr, *slot_d = nullptr, *acc_pos_d = nullptr, *acc_slot_d = nullptr;
   int *pb_last_d = nullptr, *pb_owner_d = nullptr, *pb_meta_h = nullptr;
   // keys: a batch of the dense scans' rows (kIdxBatch x kstride), or the Reindex scans' rows (Q x the pool)
   uint16_t *keys, *bkeys, *topkey, *poolkey;

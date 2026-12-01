@@ -76,7 +76,7 @@ struct PArgs {
 // block b of row r into stage st: b < 2 the window (positions pos-127+64b+k from win_lo on), else topk
 // entries 64(b-2)+k.
 // Invalid keys are zero-filled (their scores are masked; zero codes keep P*V finite).
-__device__ __forceinline__ void issue_block(const PArgs& a, uint8_t* sm, int p, int b, int st, int sbase = 0) {
+__device__ __forceinline__ void issue_block(const PArgs& a, uint8_t* sm, int p, int b, int st, int sbase = 0, int cslot = 0) {
   const int tid = threadIdx.x;
   uint8_t* cod = sm + kOffCode + st * kCodeB;
   uint8_t* scl = sm + kOffScl + st * kSclB;
@@ -105,8 +105,10 @@ __device__ __forceinline__ void issue_block(const PArgs& a, uint8_t* sm, int p, 
       const int k = (tid >> 4) + 16 * it, kp = kps[it];
       const bool ok = kp >= 0;
       const size_t e = ok ? (size_t)kp : 0;
-      pa::cp16(cod + k * 512 + swz(k, c) * 16, a.ckv.kv + e * (kHead / 2) + c * 16, ok);
-      if (c < 2) pa::cp16(scl + k * 32 + c * 16, a.ckv.sc + e * 32 + c * 16, ok);
+      const uint8_t* ckv_kv = a.ckv.kv + (size_t)cslot * a.ckv.kv_stride;
+      const uint8_t* ckv_sc = a.ckv.sc + (size_t)cslot * a.ckv.sc_stride;
+      pa::cp16(cod + k * 512 + swz(k, c) * 16, ckv_kv + e * (kHead / 2) + c * 16, ok);
+      if (c < 2) pa::cp16(scl + k * 32 + c * 16, ckv_sc + e * 32 + c * 16, ok);
       if (c == 0) val[k] = ok;
     }
   }
@@ -288,8 +290,10 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
   int p_cur = __ldg(a.pos + bx), p_nxt = bx + G < a.rows ? __ldg(a.pos + bx + G) : 0;
   int s_cur = a.seg_base ? __ldg(a.seg_base + bx) : 0;
   int s_nxt = (a.seg_base && bx + G < a.rows) ? __ldg(a.seg_base + bx + G) : 0;
+  int c_cur = a.ckv.slot ? __ldg(a.ckv.slot + bx) : 0;
+  int c_nxt = (a.ckv.slot && bx + G < a.rows) ? __ldg(a.ckv.slot + bx + G) : 0;
   issue_q<NG>(a, sm, bx, hg, p_cur, 0);
-  issue_block(a, sm, p_cur, 0, 0, s_cur);
+  issue_block(a, sm, p_cur, 0, 0, s_cur, c_cur);
   pa::cp_commit();
 
   uint32_t qa[16][4];
@@ -303,6 +307,8 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
       p_nxt = r + G < a.rows ? __ldg(a.pos + r + G) : 0;
       s_cur = s_nxt;
       s_nxt = (a.seg_base && r + G < a.rows) ? __ldg(a.seg_base + r + G) : 0;
+      c_cur = c_nxt;
+      c_nxt = (a.ckv.slot && r + G < a.rows) ? __ldg(a.ckv.slot + r + G) : 0;
     }
     pa::cp_wait_all();
     __syncthreads();
@@ -317,7 +323,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
     // block 1 the next row's q (this row's was read at block 0)
     if (it + 1 < nitems)
       issue_block(a, sm, b + 1 < a.nb ? p_cur : p_nxt, b + 1 < a.nb ? b + 1 : 0, st ^ 1,
-                  b + 1 < a.nb ? s_cur : s_nxt);
+                  b + 1 < a.nb ? s_cur : s_nxt, b + 1 < a.nb ? c_cur : c_nxt);
     if (b == 0 && a.kmax > 0) issue_tk(a, sm, r);
     if (b == 1 && r + G < a.rows) issue_q<NG>(a, sm, r + G, hg, p_nxt, (ri + 1) & 1);
     pa::cp_commit();
@@ -465,7 +471,7 @@ constexpr int k32OffTab = k32OffP + 2 * kHeads * kPS * 2;
 constexpr int k32Smem = k32OffTab + 2 * (kRope / 2) * 8;
 static_assert(k32Smem <= 101376, "32-head shared memory");
 
-__device__ __forceinline__ void issue_block32(const PArgs& a, uint8_t* sm, int p, int b, int st, int sbase = 0) {
+__device__ __forceinline__ void issue_block32(const PArgs& a, uint8_t* sm, int p, int b, int st, int sbase = 0, int cslot = 0) {
   const int tid = threadIdx.x;
   uint8_t* scl = sm + k32OffScl + st * kSclB;
   uint8_t* val = sm + k32OffValid + st * kBlk;
@@ -495,8 +501,10 @@ __device__ __forceinline__ void issue_block32(const PArgs& a, uint8_t* sm, int p
       const int k = (tid >> 4) + 16 * it, kp = kps[it];
       const bool ok = kp >= 0;
       const size_t e = ok ? (size_t)kp : 0;
-      pa::cp16(cod + k * 256 + swz(k, c) * 16, a.ckv.kv + e * (kHead / 2) + c * 16, ok);
-      if (c < 2) pa::cp16(scl + k * 32 + c * 16, a.ckv.sc + e * 32 + c * 16, ok);
+      const uint8_t* ckv_kv = a.ckv.kv + (size_t)cslot * a.ckv.kv_stride;
+      const uint8_t* ckv_sc = a.ckv.sc + (size_t)cslot * a.ckv.sc_stride;
+      pa::cp16(cod + k * 256 + swz(k, c) * 16, ckv_kv + e * (kHead / 2) + c * 16, ok);
+      if (c < 2) pa::cp16(scl + k * 32 + c * 16, ckv_sc + e * 32 + c * 16, ok);
       if (c == 0) val[k] = ok;
     }
   }
@@ -719,8 +727,10 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_kernel(PArgs a) {
   int p_nxt = bx + G < a.rows ? __ldg(a.pos + bx + G) : 0;
   int s_cur = a.seg_base ? __ldg(a.seg_base + bx) : 0;
   int s_nxt = (a.seg_base && bx + G < a.rows) ? __ldg(a.seg_base + bx + G) : 0;
+  int c_cur = a.ckv.slot ? __ldg(a.ckv.slot + bx) : 0;
+  int c_nxt = (a.ckv.slot && bx + G < a.rows) ? __ldg(a.ckv.slot + bx + G) : 0;
   issue_q32(a, sm, bx, hg_pair, p_cur, 0);
-  issue_block32(a, sm, p_cur, 0, 0, s_cur);
+  issue_block32(a, sm, p_cur, 0, 0, s_cur, c_cur);
   if (a.kmax > 0) issue_tk32(a, sm, bx);
   pa::cp_commit();
 
@@ -814,6 +824,8 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_kernel(PArgs a) {
       p_nxt = r + G < a.rows ? __ldg(a.pos + r + G) : 0;
       s_cur = s_nxt;
       s_nxt = (a.seg_base && r + G < a.rows) ? __ldg(a.seg_base + r + G) : 0;
+      c_cur = c_nxt;
+      c_nxt = (a.ckv.slot && r + G < a.rows) ? __ldg(a.ckv.slot + r + G) : 0;
     }
     for (int b = 0; b < a.nb; ++b) {
       const int st = b < 2 ? 0 : (b & 1);
@@ -835,7 +847,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_kernel(PArgs a) {
       // Double-buffer FP4 blocks (b >= 2 -> prefetch b + 1 into st ^ 1); window blocks (b = 0, 1)
       // reuse full 32 KB cod so their next block is issued right after pv_block finishes.
       if (b >= 2 && b + 1 < a.nb) {
-        issue_block32(a, sm, p_cur, b + 1, st ^ 1);
+        issue_block32(a, sm, p_cur, b + 1, st ^ 1, s_cur, c_cur);
         pa::cp_commit();
       }
       const uint8_t* cod = b < 2 ? (sm + k32OffCode) : (sm + k32OffCode + st * k32Fp4B);
@@ -856,7 +868,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_kernel(PArgs a) {
       else pv_block32<false>(cod, scl, ps0, ps1, w, o0, o1);
       if (b < 2 && b + 1 < a.nb) {
         __syncthreads();  // pv_block done reading cod[0..32KB)
-        issue_block32(a, sm, p_cur, b + 1, (b + 1) < 2 ? 0 : ((b + 1) & 1), s_cur);
+        issue_block32(a, sm, p_cur, b + 1, (b + 1) < 2 ? 0 : ((b + 1) & 1), s_cur, c_cur);
         pa::cp_commit();
       }
     }
@@ -885,7 +897,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_kernel(PArgs a) {
     write_hg(1, o1, l0[1], l1[1], m0[1], m1[1]);
     if (ri + 1 < nrows) {
       __syncthreads();  // done with cod and tk of row r; issue b=0 + tk of row r+G
-      issue_block32(a, sm, p_nxt, 0, 0, s_nxt);
+      issue_block32(a, sm, p_nxt, 0, 0, s_nxt, c_nxt);
       if (a.kmax > 0) issue_tk32(a, sm, r + G);
       pa::cp_commit();
     }
@@ -1090,8 +1102,10 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_nvf4_kernel(PArgs a) {
   int p_nxt = bx + G < a.rows ? __ldg(a.pos + bx + G) : 0;
   int s_cur = a.seg_base ? __ldg(a.seg_base + bx) : 0;
   int s_nxt = (a.seg_base && bx + G < a.rows) ? __ldg(a.seg_base + bx + G) : 0;
+  int c_cur = a.ckv.slot ? __ldg(a.ckv.slot + bx) : 0;
+  int c_nxt = (a.ckv.slot && bx + G < a.rows) ? __ldg(a.ckv.slot + bx + G) : 0;
   issue_q32(a, sm, bx, hg_pair, p_cur, 0);
-  issue_block32(a, sm, p_cur, 0, 0, s_cur);
+  issue_block32(a, sm, p_cur, 0, 0, s_cur, c_cur);
   if (a.kmax > 0) issue_tk32(a, sm, bx);
   pa::cp_commit();
 
@@ -1183,6 +1197,8 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_nvf4_kernel(PArgs a) {
       p_nxt = r + G < a.rows ? __ldg(a.pos + r + G) : 0;
       s_cur = s_nxt;
       s_nxt = (a.seg_base && r + G < a.rows) ? __ldg(a.seg_base + r + G) : 0;
+      c_cur = c_nxt;
+      c_nxt = (a.ckv.slot && r + G < a.rows) ? __ldg(a.ckv.slot + r + G) : 0;
     }
     // Phase 1: exact FP8 window blocks (b = 0, 1)
     {
@@ -1218,7 +1234,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_nvf4_kernel(PArgs a) {
         pv_block32<true>(cod, scl, ps0, ps1, w, o0, o1);
         if (b + 1 < a.nb) {
           __syncthreads();
-          issue_block32(a, sm, p_cur, b + 1, (b + 1) < 2 ? 0 : ((b + 1) & 1), s_cur);
+          issue_block32(a, sm, p_cur, b + 1, (b + 1) < 2 ? 0 : ((b + 1) & 1), s_cur, c_cur);
           pa::cp_commit();
         }
       }
@@ -1241,7 +1257,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_nvf4_kernel(PArgs a) {
           }
         }
         if (b + 1 < a.nb) {
-          issue_block32(a, sm, p_cur, b + 1, st ^ 1);
+          issue_block32(a, sm, p_cur, b + 1, st ^ 1, s_cur, c_cur);
           pa::cp_commit();
         }
         const uint8_t* cod = sm + k32OffCode + st * k32Fp4B;
@@ -1306,7 +1322,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_nvf4_kernel(PArgs a) {
     write_hg(1, o1, l0[1], l1[1], m0[1], m1[1]);
     if (ri + 1 < nrows) {
       __syncthreads();
-      issue_block32(a, sm, p_nxt, 0, 0, s_nxt);
+      issue_block32(a, sm, p_nxt, 0, 0, s_nxt, c_nxt);
       if (a.kmax > 0) issue_tk32(a, sm, r + G);
       pa::cp_commit();
     }
