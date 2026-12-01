@@ -210,6 +210,9 @@ void gemm_mxf4_swiglu_p(const uint8_t* xq4, const uint8_t* xs4, int M, const uin
 // its GemvCfg) the outputs are that kernel's normed rows bit for bit; with D / 8 the 1/rms may differ in its last bit.
 void rmsnorm(const __nv_bfloat16* x, const __nv_bfloat16* w, int M, int D, float eps, __nv_bfloat16* y, uint8_t* q,
              uint8_t* s, cudaStream_t st, int threads = 0);
+// Wave 10B: 1-read 160-thread RMSNorm(D=1280) fused with lane-matched MXFP4 quant (and optional simultaneous FP8).
+void rmsnorm_1280_mxf4(const __nv_bfloat16* x, const __nv_bfloat16* w, int M, float eps, uint8_t* q4, uint8_t* s4,
+                       uint8_t* q8, uint8_t* s8, cudaStream_t st);
 // Router selection from fp32 logits [M][E] (E <= 512): scores sqrt(softplus(l)), top-6 of
 // scores + bias (descending), weights = scores / (sum + 1e-20) * route_scale.
 void router_topk(const float* logits, const float* bias, int M, int E, int* idx, float* wts, float route_scale,

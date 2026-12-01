@@ -299,6 +299,78 @@ __global__ void __launch_bounds__(320) k_rmsnorm_5120(const __nv_bfloat16* __res
   emit8(v1, tid + 320);
 }
 
+// Wave 10B: 1-read 160-thread RMSNorm for D=1280 (caches 1x uint4 = 8 bf16/thread in registers), with optional
+// fused BF16, FP8 (q8/s8), and lane-matched MXFP4 (q4/s4) outputs — bit-identical to rmsnorm + quant_mxf4_perm_p.
+__global__ void __launch_bounds__(160) k_rmsnorm_1280(const __nv_bfloat16* __restrict__ x,
+                                                      const __nv_bfloat16* __restrict__ w, float eps,
+                                                      __nv_bfloat16* __restrict__ yb, uint8_t* __restrict__ q8,
+                                                      uint8_t* __restrict__ s8, uint8_t* __restrict__ q4,
+                                                      uint8_t* __restrict__ s4) {
+  __shared__ float ws[5];
+  const size_t row = blockIdx.x;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  pdl_launch_dependents();
+  pdl_wait();
+  const uint4 v = *reinterpret_cast<const uint4*>(x + row * 1280 + 8 * tid);
+  const uint32_t* vv = &v.x;
+  float ss = 0.f;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float a = bf16_lo(vv[j]), b = bf16_hi(vv[j]);
+    ss = fmaf(a, a, ss);
+    ss = fmaf(b, b, ss);
+  }
+  ss = warp_sum(ss);
+  if (lane == 0) ws[warp] = ss;
+  __syncthreads();
+  if (tid == 0) {
+    float tot = ws[0] + ws[1] + ws[2] + ws[3] + ws[4];
+    ws[0] = rsqrtf(tot * (1.0f / 1280.f) + eps);
+  }
+  __syncthreads();
+  const float r = ws[0];
+  const uint4 wv = *reinterpret_cast<const uint4*>(w + 8 * tid);
+  const uint32_t* wp = &wv.x;
+  float y[8];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    y[2 * j] = __bfloat162float(__float2bfloat16_rn(bf16_lo(wp[j]) * (bf16_lo(vv[j]) * r)));
+    y[2 * j + 1] = __bfloat162float(__float2bfloat16_rn(bf16_hi(wp[j]) * (bf16_hi(vv[j]) * r)));
+  }
+  if (yb) {
+    uint4 o;
+    o.x = pack_bf16x2(y[0], y[1]);
+    o.y = pack_bf16x2(y[2], y[3]);
+    o.z = pack_bf16x2(y[4], y[5]);
+    o.w = pack_bf16x2(y[6], y[7]);
+    *reinterpret_cast<uint4*>(yb + row * 1280 + 8 * tid) = o;
+  }
+  if (q8 || q4) {
+    float amax = 0.f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) amax = fmaxf(amax, fabsf(y[j]));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    const int blk = tid >> 2, t = tid & 3;
+    if (q8) {
+      const uint32_t e = act_scale_byte(amax);
+      uint2 qv = make_uint2(0, 0);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) (j < 4 ? qv.x : qv.y) |= quant_e4m3(y[j], e) << (8 * (j & 3));
+      *reinterpret_cast<uint2*>(q8 + row * 1280 + 8 * tid) = qv;
+      if (t == 0 && s8) s8[row * 40 + blk] = (uint8_t)e;
+    }
+    if (q4) {
+      const uint32_t ex = act_scale_byte_fp4(amax);
+      const float inv = __uint_as_float((254u - ex) << 23);
+      const uint32_t w4 = e2m1x2_pack(y[0] * inv, y[1] * inv) | (e2m1x2_pack(y[2] * inv, y[3] * inv) << 8) |
+                          (e2m1x2_pack(y[4] * inv, y[5] * inv) << 16) | (e2m1x2_pack(y[6] * inv, y[7] * inv) << 24);
+      reinterpret_cast<uint32_t*>(q4 + row * 640 + blk * 16)[t] = w4;
+      if (t == 0 && s4) s4[row * 40 + blk] = (uint8_t)ex;
+    }
+  }
+}
+
 void rmsnorm(const __nv_bfloat16* x, const __nv_bfloat16* w, int M, int D, float eps, __nv_bfloat16* y, uint8_t* q,
              uint8_t* s, cudaStream_t st, int threads) {
   if (D % 256 || D > 8192 || threads < 0 || threads % 32 || threads > 1024) die("rmsnorm: D=%d threads=%d", D, threads);
@@ -306,7 +378,16 @@ void rmsnorm(const __nv_bfloat16* x, const __nv_bfloat16* w, int M, int D, float
     launch_pdl(k_rmsnorm_5120, dim3(M), dim3(320), 0, st, true, x, w, eps, y, q, s);
     return;
   }
+  if (D == 1280 && threads == 0) {
+    launch_pdl(k_rmsnorm_1280, dim3(M), dim3(160), 0, st, true, x, w, eps, y, q, s, (uint8_t*)nullptr, (uint8_t*)nullptr);
+    return;
+  }
   launch_pdl(k_rmsnorm, dim3(M), dim3(threads ? threads : D / 8), 0, st, true, x, w, D, eps, y, q, s);
+}
+
+void rmsnorm_1280_mxf4(const __nv_bfloat16* x, const __nv_bfloat16* w, int M, float eps, uint8_t* q4, uint8_t* s4,
+                       uint8_t* q8, uint8_t* s8, cudaStream_t st) {
+  launch_pdl(k_rmsnorm_1280, dim3(M), dim3(160), 0, st, true, x, w, eps, (__nv_bfloat16*)nullptr, q8, s8, q4, s4);
 }
 
 void router_topk(const float* logits, const float* bias, int M, int E, int* idx, float* wts, float route_scale,

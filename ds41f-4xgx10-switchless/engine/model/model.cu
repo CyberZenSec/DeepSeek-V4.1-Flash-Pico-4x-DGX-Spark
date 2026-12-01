@@ -740,7 +740,7 @@ void Model::Impl::indexer(int L, int R, int ctx) {
     const int m = std::min(kDecodeRows, R - r0);
     attn::IndexKeys ik = ik0;
     if (ik.slot) ik.slot += r0;
-    const attn::IndexSel top{kIdxTopk, topk[slot] + (size_t)r0 * kIdxTopk, topkey[slot] + (size_t)r0 * kIdxTopk, kIdxTopk};
+    const attn::IndexSel top{kIdxTopk, topk[slot] + (size_t)r0 * kIdxTopk, nullptr, kIdxTopk};
     const uint16_t* iq = U(iqpre) + (size_t)r0 * kIdxQ;
     const float* wp = wproj + (size_t)r0 * kIdxHeads;
     if (reindex(L)) {
@@ -749,7 +749,7 @@ void Model::Impl::indexer(int L, int R, int ctx) {
       continue;
     }
     const attn::IndexSel ps = L == 20 ? attn::IndexSel{kPoolBlocks, pool + (size_t)r0 * kPoolBlocks,
-                                                       poolkey + (size_t)r0 * kPoolBlocks, kPoolBlocks}
+                                                       nullptr, kPoolBlocks}
                                       : attn::IndexSel{};
     attn::index_dense(iq, wp, pos_d + r0, rope_yarn, m, ratio, ik, ctx / ratio, keys, kstride, bkeys, kstride / 8, top, ps,
                       dense_scratch, true, st);
@@ -810,10 +810,16 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   }
   if (dumps) dump(sink, L, "attn_in", pos0, R, y, kDim * 2);
   if (ncomp) {  // this rank's 128 rows of the compressor's wkv (and wgate)
-    const attn::CompressorWeights cw{ratio_of(L), U(w.c_wkv), U(w.c_wgate), nullptr, nullptr, nullptr};
-    for (int r0 = 0; r0 < R; r0 += kDecodeRows)  // attn's rows per call (wide64: groups)
-      attn::compressor_project_rows(U(y) + (size_t)r0 * kDim, cw, 0, kCompPart, pck + (size_t)r0 * kCompPart,
-                                    pcs + (size_t)r0 * kCompPart, std::min(kDecodeRows, R - r0), true, st);
+    if (wide && !(wx & 16)) {
+      // Wave 10B: single-read BF16 GEMM over all R rows instead of 24x 16-row GEMV re-reads (100% lossless)
+      dsk::gemm_bf16_rows_p(y, R, kDim, U(w.c_wkv), ncomp == 2 ? U(w.c_wgate) : nullptr, kCompPart,
+                            ncomp * kCompPart, pck, ncomp == 2 ? pcs : nullptr, ratio_of(L) == 1, st);
+    } else {
+      const attn::CompressorWeights cw{ratio_of(L), U(w.c_wkv), U(w.c_wgate), nullptr, nullptr, nullptr};
+      for (int r0 = 0; r0 < R; r0 += kDecodeRows)  // attn's rows per call (wide64: groups)
+        attn::compressor_project_rows(U(y) + (size_t)r0 * kDim, cw, 0, kCompPart, pck + (size_t)r0 * kCompPart,
+                                      pcs + (size_t)r0 * kCompPart, std::min(kDecodeRows, R - r0), true, st);
+    }
   }
   if (idx_src(L)) {  // the indexer's head weights need only y
     fork(sb);
@@ -864,19 +870,23 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
                           idx_src(L) ? 2 : 1, kQLora, c8k, st);
     }
   } else if (wide && (wide_fp4 & 1) && w.wqb_4) {
-    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, idx_src(L) ? oq : nullptr, idx_src(L) ? os : nullptr, st,
-                 norm_nt(c8k, R));
+    // Wave 10B: 1-read 160-thread RMSNorm(1280) fused directly with MXFP4-perm (and simultaneous FP8 on indexer layers)
     if (idx_src(L)) {
+      uint8_t* q4 = reinterpret_cast<uint8_t*>(o);  // o [R][8192] bf16 is scratch before sparse_attn
+      uint8_t* s4 = q4 + (((size_t)R * (kQLora / 2) + 255) & ~(size_t)255);
+      dsk::rmsnorm_1280_mxf4(qa, w.q_norm, R, kNormEps, q4, s4, oq, os, st);
       const dsk::Fp8Seg iseg{w.ix_wqb, w.ix_sqb, iqpre, kIdxQ};
       dsk::gemm_fp8_p(oq, os, R, &iseg, 1, kQLora, st);
+      dsk::gemm_mxf4_k64_p(q4, s4, R, w.wqb_4, w.sqb_4, kQ, kQLora, q, st);
+    } else {
+      dsk::rmsnorm_1280_mxf4(qa, w.q_norm, R, kNormEps, oq, os, nullptr, nullptr, st);
+      dsk::gemm_mxf4_k64_p(oq, os, R, w.wqb_4, w.sqb_4, kQ, kQLora, q, st);
     }
-    dsk::quant_mxf4_perm_p(o, R, kQLora, oq, os, st);
-    dsk::gemm_mxf4_k64_p(oq, os, R, w.wqb_4, w.sqb_4, kQ, kQLora, q, st);
   } else if (wide) {
     dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));
     dsk::gemm_fp8_p(oq, os, R, qseg, idx_src(L) ? 2 : 1, kQLora, st);
   } else if (R <= kDecodeRows && w.wqb_4) {
-    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, o, oq, os, st, norm_nt(c8k, R));
+    dsk::rmsnorm(qa, w.q_norm, R, kQLora, kNormEps, nullptr, oq, os, st, norm_nt(c8k, R));
     dsk::gemv_mxf4(oq, os, R, w.wqb_4, w.sqb_4, kQ, kQLora, q, dsk::GemvCfg{1, 2, 5}, st);
     if (idx_src(L)) dsk::gemv_fp8(oq, os, R, w.ix_wqb, w.ix_sqb, kIdxQ, kQLora, iqpre, c8k, st);
   } else if (R > dsk::kLowRows && unfused16()) {  // night: wq_b's input normed once (oq/os are free until wo_a)
@@ -901,8 +911,11 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   const int attn_sp = (R > kDecodeRows && wide_sp > 0)
                           ? (R >= 48 ? 1 : std::max(1, std::min(sp_max, (96 + R - 1) / R)))
                           : sp_max;
-  attn::sparse_attn(U(q), pos_d, attn::WinBounds{}, R, tab, win, ckv, tk, kmax, w.sink, U(o), attn_sp,
-                    attn::AttnScratch{po, pml, kMaxSplits}, st, true);
+  const bool fuse_o8 = (wide && !(wx & 2) && !(wide_fp4 & 16) && (wide_fp4 & 2) && w.wob_4) ||
+                       (!wide && !(lx & 2) && R <= kDecodeRows && w.woa_4);
+  attn::sparse_attn(U(q), pos_d, attn::WinBounds{}, R, tab, win, ckv, tk, kmax, w.sink,
+                    fuse_o8 ? nullptr : U(o), attn_sp, attn::AttnScratch{po, pml, kMaxSplits}, st, true,
+                    fuse_o8 ? o8q : nullptr, fuse_o8 ? o8s : nullptr);
   // output projections; wo_b is row-parallel: partial sums, all-reduced in fp32 in rank order, then
   // hc_post into mid and the FFN's collapse (by attn_pre) in the same kernel
   const bool attn_bulk = (wide_ar() && R >= ar_bulk_min(1)) || ((size_t)R * kDim * 2 + (size_t)R * ops::kMixStride * 4 > ch.cap);
@@ -939,7 +952,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     dsk::gemm_mxf4_woa_p(o8q, o8s, R, w.woa_4, w.soa_4, kOPart, kWoaK, kOGroupRows, oq, os, st);
     dsk::gemm_mxf4_k64_p(oq, os, R, w.wob_4, w.sob_4, kDim, kOPart, part, st);
   } else if (wide && (wide_fp4 & 2) && w.wob_4) {
-    dsk::act_quant(o, R, kQ, o8q, o8s, st);
+    if (!fuse_o8) dsk::act_quant(o, R, kQ, o8q, o8s, st);
     dsk::gemm_woa_fp8_p(o8q, o8s, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, oq, os, st, true);
     if (attn_pipe >= 2 && attn_bulk && R >= 64) {
       const int scols = kDim / attn_pipe;
@@ -963,7 +976,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     dsk::gemm_fp8_p(oq, os, R, &bseg, 1, kOPart, st);
   } else {
     if (R <= kDecodeRows && w.woa_4) {
-      dsk::act_quant(o, R, kQ, o8q, o8s, st);
+      if (!fuse_o8) dsk::act_quant(o, R, kQ, o8q, o8s, st);
       dsk::gemv_mxf4_woa(o8q, o8s, R, w.woa_4, w.soa_4, kOPart, kWoaK, kOGroupRows, oq, os, dsk::GemvCfg{1, 2, 8}, st);
     } else {
       dsk::gemv_woa(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, cwoa, false, st, oq, os);

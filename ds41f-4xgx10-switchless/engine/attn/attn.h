@@ -173,7 +173,8 @@ struct WinBounds {
 // path). (Merging in the main launch, by each row's last CTA, measured slower: one CTA reads every split.)
 void sparse_attn(const uint16_t* q_pre, const int* pos, WinBounds wb, int rows, const float2* table, Window win,
                  Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, int splits,
-                 AttnScratch scratch, cudaStream_t s, bool pdl = false);
+                 AttnScratch scratch, cudaStream_t s, bool pdl = false, uint8_t* out_q = nullptr,
+                 uint8_t* out_s = nullptr);
 
 // ---- mHC ----------------------------------------------------------------------------------------
 // The residual stream is x [rows][4][5120] bf16 (kHcDim = 20480 flattened). A sublayer's mixes are
