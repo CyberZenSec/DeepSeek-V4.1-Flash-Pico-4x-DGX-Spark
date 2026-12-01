@@ -71,12 +71,14 @@ struct PArgs {
   float scale;
   uint16_t* out;
   const int* seg_base;  // Wave 7B-1: optional [rows] linear key base per session (when set, key slot = seg_base[r] + kp)
+  const int* seg_lo;    // Wave 10C: optional [rows] per-row window lower bound (packed CED replay)
 };
 
-// block b of row r into stage st: b < 2 the window (positions pos-127+64b+k from win_lo on), else topk
+// block b of row r into stage st: b < 2 the window (positions pos-127+64b+k from wlo on), else topk
 // entries 64(b-2)+k.
 // Invalid keys are zero-filled (their scores are masked; zero codes keep P*V finite).
-__device__ __forceinline__ void issue_block(const PArgs& a, uint8_t* sm, int p, int b, int st, int sbase = 0, int cslot = 0) {
+__device__ __forceinline__ void issue_block(const PArgs& a, uint8_t* sm, int p, int b, int st, int sbase = 0,
+                                            int cslot = 0, int wlo = 0) {
   const int tid = threadIdx.x;
   uint8_t* cod = sm + kOffCode + st * kCodeB;
   uint8_t* scl = sm + kOffScl + st * kSclB;
@@ -86,7 +88,7 @@ __device__ __forceinline__ void issue_block(const PArgs& a, uint8_t* sm, int p, 
 #pragma unroll
     for (int it = 0; it < 8; ++it) {
       const int k = (tid >> 5) + 8 * it, kp = p - (kWindow - 1) + kBlk * b + k;
-      const bool ok = kp >= a.win_lo;
+      const bool ok = kp >= wlo;
       const size_t slot = ok ? (a.seg_base ? (size_t)(sbase + kp) : (size_t)((kp - a.win.base) & a.win.mask)) : 0;
       pa::cp16(cod + k * 512 + swz(k, c) * 16, a.win.kv + slot * kHead + c * 16, ok);
       if (c == 0) {
@@ -292,8 +294,10 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
   int s_nxt = (a.seg_base && bx + G < a.rows) ? __ldg(a.seg_base + bx + G) : 0;
   int c_cur = a.ckv.slot ? __ldg(a.ckv.slot + bx) : 0;
   int c_nxt = (a.ckv.slot && bx + G < a.rows) ? __ldg(a.ckv.slot + bx + G) : 0;
+  int w_cur = a.seg_lo ? __ldg(a.seg_lo + bx) : a.win_lo;
+  int w_nxt = (a.seg_lo && bx + G < a.rows) ? __ldg(a.seg_lo + bx + G) : a.win_lo;
   issue_q<NG>(a, sm, bx, hg, p_cur, 0);
-  issue_block(a, sm, p_cur, 0, 0, s_cur, c_cur);
+  issue_block(a, sm, p_cur, 0, 0, s_cur, c_cur, w_cur);
   pa::cp_commit();
 
   uint32_t qa[16][4];
@@ -309,6 +313,8 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
       s_nxt = (a.seg_base && r + G < a.rows) ? __ldg(a.seg_base + r + G) : 0;
       c_cur = c_nxt;
       c_nxt = (a.ckv.slot && r + G < a.rows) ? __ldg(a.ckv.slot + r + G) : 0;
+      w_cur = w_nxt;
+      w_nxt = (a.seg_lo && r + G < a.rows) ? __ldg(a.seg_lo + r + G) : a.win_lo;
     }
     pa::cp_wait_all();
     __syncthreads();
@@ -323,7 +329,8 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p_kernel(PArgs a) {
     // block 1 the next row's q (this row's was read at block 0)
     if (it + 1 < nitems)
       issue_block(a, sm, b + 1 < a.nb ? p_cur : p_nxt, b + 1 < a.nb ? b + 1 : 0, st ^ 1,
-                  b + 1 < a.nb ? s_cur : s_nxt, b + 1 < a.nb ? c_cur : c_nxt);
+                  b + 1 < a.nb ? s_cur : s_nxt, b + 1 < a.nb ? c_cur : c_nxt,
+                  b + 1 < a.nb ? w_cur : w_nxt);
     if (b == 0 && a.kmax > 0) issue_tk(a, sm, r);
     if (b == 1 && r + G < a.rows) issue_q<NG>(a, sm, r + G, hg, p_nxt, (ri + 1) & 1);
     pa::cp_commit();
@@ -1333,7 +1340,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_p32_nvf4_kernel(PArgs a) {
 
 void sparse_attn_p(const uint16_t* q_pre, const int* pos, int rows, const float2* table, attn::Window win,
                    attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, cudaStream_t s,
-                   int win_lo, const int* seg_base) {
+                   int win_lo, const int* seg_base, const int* seg_lo) {
   static const int nsm = [] {
     int d, n;
     CUDA_CHECK(cudaGetDevice(&d));
@@ -1358,6 +1365,7 @@ void sparse_attn_p(const uint16_t* q_pre, const int* pos, int rows, const float2
   a.scale = (float)std::pow(512.0, -0.5);
   a.out = out;
   a.seg_base = seg_base;
+  a.seg_lo = seg_lo;
   attn_p_kernel<1><<<std::min(rows, nsm), kThreads, kSmem, s>>>(a);
   CUDA_CHECK(cudaGetLastError());
 }

@@ -128,7 +128,7 @@ __global__ void kv_write_sets_kernel(KvSets a, const int* count, const int* pos0
 
 __global__ void kv_write_packed_kernel(const uint16_t* kv_pre, const uint16_t* norm_w, const int* pos,
                                        const float2* table, uint8_t* lin_kv, uint8_t* lin_sc, Window ring, int rows,
-                                       const int* seg_len) {
+                                       const int* seg_len, const int* seg_base) {
   int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
   if (row >= rows) return;
   float nw[16];
@@ -170,9 +170,10 @@ __global__ void kv_write_packed_kernel(const uint16_t* kv_pre, const uint16_t* n
   for (int j = 0; j < 16; ++j) q[j / 4] |= (uint32_t)fp8_code(v[j], sc) << (8 * (j & 3));
   const uint4 qv = make_uint4(q[0], q[1], q[2], q[3]);
   const uint8_t scb = f_to_ue8m0(sc);
-  // 1. Linear packed buffer at slot = row
-  *reinterpret_cast<uint4*>(lin_kv + (size_t)row * kHead + lane * 16) = qv;
-  if ((lane & 1) == 0) lin_sc[(size_t)row * 16 + lane / 2] = scb;
+  // 1. Linear packed buffer at slot = seg_base ? (seg_base[row] + p) : row
+  const int lslot = seg_base ? (seg_base[row] + p) : row;
+  *reinterpret_cast<uint4*>(lin_kv + (size_t)lslot * kHead + lane * 16) = qv;
+  if ((lane & 1) == 0) lin_sc[(size_t)lslot * 16 + lane / 2] = scb;
   // 2. Persistent session ring at slot = (p - rw.base) & rw.mask (only tail <= kRing positions to avoid wrap race)
   if (!seg_len || (seg_len[row] - p) <= kRing) {
     const Window rw = win_at(ring, row);
@@ -180,6 +181,26 @@ __global__ void kv_write_packed_kernel(const uint16_t* kv_pre, const uint16_t* n
     *reinterpret_cast<uint4*>(rw.kv + (size_t)rslot * kHead + lane * 16) = qv;
     if ((lane & 1) == 0) rw.sc[(size_t)rslot * 16 + lane / 2] = scb;
   }
+}
+
+__global__ void kv_copy_ring_prefix_kernel(Window ring, const int* lin_off, const int* pos0, const int* pre_cnt,
+                                           const int* unit, int N, uint8_t* lin_kv, uint8_t* lin_sc) {
+  const int k = blockIdx.y;
+  if (k >= N) return;
+  const int j = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31;
+  const int cnt = pre_cnt[k];
+  if (j >= cnt) return;
+  const int p = pos0[k] - cnt + j;
+  const int u = ring.kv_stride ? unit[k] : 0;
+  const int rslot = (p - ring.base) & ring.mask;
+  const int lslot = lin_off[k] + j;
+  const uint8_t* skv = ring.kv + (size_t)u * ring.kv_stride + (size_t)rslot * kHead;
+  const uint8_t* ssc = ring.sc + (size_t)u * ring.sc_stride + (size_t)rslot * 16;
+  *reinterpret_cast<uint4*>(lin_kv + (size_t)lslot * kHead + lane * 16) =
+      *reinterpret_cast<const uint4*>(skv + lane * 16);
+  if (lane == 0)
+    *reinterpret_cast<uint4*>(lin_sc + (size_t)lslot * 16) = *reinterpret_cast<const uint4*>(ssc);
 }
 
 __global__ void kv_write_sets_n_kernel(KvSets a, int rows, const int* pos, const float2* table) {
@@ -308,10 +329,21 @@ void kv_write_sets_n(const KvSets& sets, int rows, const int* pos, const float2*
 }
 
 void kv_write_packed(const uint16_t* kv_pre, const uint16_t* norm_w, const int* pos, const float2* table,
-                     uint8_t* lin_kv, uint8_t* lin_sc, Window ring, int rows, cudaStream_t s, const int* seg_len) {
+                     uint8_t* lin_kv, uint8_t* lin_sc, Window ring, int rows, cudaStream_t s, const int* seg_len,
+                     const int* seg_base) {
   if (rows <= 0) return;
   check_slots(ring, "kv_write_packed");
-  kv_write_packed_kernel<<<(rows + 3) / 4, 128, 0, s>>>(kv_pre, norm_w, pos, table, lin_kv, lin_sc, ring, rows, seg_len);
+  kv_write_packed_kernel<<<(rows + 3) / 4, 128, 0, s>>>(kv_pre, norm_w, pos, table, lin_kv, lin_sc, ring, rows,
+                                                        seg_len, seg_base);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void kv_copy_ring_prefix(Window ring, const int* lin_off, const int* pos0, const int* pre_cnt, const int* unit,
+                         int N, uint8_t* lin_kv, uint8_t* lin_sc, cudaStream_t s) {
+  if (N <= 0) return;
+  check_slots(ring, "kv_copy_ring_prefix");
+  kv_copy_ring_prefix_kernel<<<dim3((kWindow - 1 + 3) / 4, N), 128, 0, s>>>(ring, lin_off, pos0, pre_cnt, unit, N,
+                                                                            lin_kv, lin_sc);
   CUDA_CHECK(cudaGetLastError());
 }
 

@@ -728,22 +728,26 @@ std::vector<float> batch_tf_loop(model::Model& m, const Cmd& c, const std::vecto
 void batch_prefill_packed(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e,
                           const std::vector<std::vector<int32_t>>& tokens, Watchdog& wd, const OnBatch& on) {
   const int n = (int)e.size();
-  std::vector<int> slots(n), lens(n);
+  std::vector<int> slots(n), lens(n), pos0(n);
   std::vector<model::Sampling> sps(n);
   std::vector<int32_t> flat;
   size_t total = 0;
   for (int k = 0; k < n; ++k) total += tokens[k].size();
   flat.reserve(total);
+  bool any_warm = false;
   for (int k = 0; k < n; ++k) {
     slots[k] = e[k].slot;
     lens[k] = (int)tokens[k].size();
+    pos0[k] = e[k].pos0;
+    if (e[k].pos0 > 0) any_warm = true;
     sps[k] = e[k].sp;
     flat.insert(flat.end(), tokens[k].begin(), tokens[k].end());
   }
   wd.started = now_s();
   const model::SampleOut& o =
       m.wait(m.prefill_batch(n, slots.data(), lens.data(), flat.data(), sps.data(),
-                             (c.flags & model::kFlagSpecAccept) != 0));
+                             (c.flags & model::kFlagSpecAccept) != 0, any_warm ? pos0.data() : nullptr,
+                             (c.flags & model::kFlagPrefillCed) != 0));
   wd.started = 0;
   if (on)
     for (int k = 0; k < n; ++k) on(k, o, k);

@@ -19,7 +19,7 @@ namespace dsk {
 // to bf16 for PV and the sink in the denominator, as the reference; not bit-exact (summation order).
 void sparse_attn_p(const uint16_t* q_pre, const int* pos, int rows, const float2* table, attn::Window win,
                    attn::Compressed ckv, const int* topk, int kmax, const float* sink, uint16_t* out, cudaStream_t s,
-                   int win_lo = 0, const int* seg_base = nullptr);
+                   int win_lo = 0, const int* seg_base = nullptr, const int* seg_lo = nullptr);
 // Data-parallel (64-head, 4 head-groups of 16) sparse attention for row-sharded prefill:
 // q_pre [rows][64][512], sink [64], out [rows][64][512], topk [rows][kmax], pos [rows].
 void sparse_attn_dp_p(const uint16_t* q_pre, const int* pos, int rows, const float2* table, attn::Window win,

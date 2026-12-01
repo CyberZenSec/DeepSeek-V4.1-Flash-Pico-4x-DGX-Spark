@@ -563,7 +563,18 @@ class Server {
     }();
     if (std::get<2>(bp_w) <= 0 || !rot_.empty() || ready_.empty()) return;
     if (ready_.front().h.req_id == last_req) return;
-    if ((int)ready_.front().prompt.size() > bp.first) return;
+    static const bool bp_warm = !getenv("DSGB10_BATCH_PREFILL_WARM") || atoi(getenv("DSGB10_BATCH_PREFILL_WARM")) != 0;
+    const Request& rf = ready_.front();
+    bool coal_ok = (int)rf.prompt.size() <= bp.first;
+    if (!coal_ok && bp_warm && (int)rf.prompt.size() <= model::kPoolBlocks * 8) {
+      const Session* s0 = find(rf.h.session_id);
+      if (!s0 && rf.h.base_session_id) s0 = find(rf.h.base_session_id);
+      if (s0) {
+        const int p = std::min(lcp(s0->hist, rf.prompt), (int)rf.prompt.size() - 1);
+        if ((int)rf.prompt.size() - p <= bp.first) coal_ok = true;
+      }
+    }
+    if (!coal_ok) return;
     last_req = ready_.front().h.req_id;
     const int cap_n = std::min<int>((int)slot_.size(), model::ops::kMaxSess);
     const double t0 = now_s();
@@ -1022,15 +1033,61 @@ class Server {
     start(std::move(rq));
   }
 
-  // Wave 4A: batch >= min_n simultaneous short cold prompts (<= max_tok) through kCmdBatchTf in parallel wide steps.
+  // Wave 4A / 10C: batch >= min_n simultaneous short cold or warm-prefix prompts (<= max_tok new tokens,
+  // total context <= 16384 for warm) through kCmdBatchPrefill (packed DP=4 prefill) or kCmdBatchTf.
   bool try_batch_start(int max_tok, int min_n) {
     if (reuse_exact() >= 2) return false;
+    static constexpr int kBatchWarmMaxCtx = model::kPoolBlocks * 8;  // 16384: L=20 pool holds every block (exact)
+    static const bool bp_warm = !getenv("DSGB10_BATCH_PREFILL_WARM") || atoi(getenv("DSGB10_BATCH_PREFILL_WARM")) != 0;
     const int cap_n = std::min<int>((int)slot_.size(), model::ops::kMaxSess);
     struct Cand {
       Request rq;
       int slot = -1;
       int need = 0;
+      uint64_t src_id = 0;
+      bool is_existing = false;
+      bool src_live = false;
+      Plan pl{};
     };
+    forget_evicted();
+    static const bool bp_accept = !getenv("DSGB10_BATCH_PREFILL_ACCEPT") || atoi(getenv("DSGB10_BATCH_PREFILL_ACCEPT")) != 0;
+    static const bool bp_packed = !getenv("DSGB10_BATCH_PREFILL_PACKED") || atoi(getenv("DSGB10_BATCH_PREFILL_PACKED")) != 0;
+    static const int bp_max_len = [] {
+      const char* s = getenv("DSGB10_BATCH_PREFILL_MAXLEN");
+      int v = s ? atoi(s) : 1024;
+      return std::max(128, std::min(4096, v));
+    }();
+    static const int bp_min_tok = getenv("DSGB10_BATCH_PREFILL_MINTOK") ? atoi(getenv("DSGB10_BATCH_PREFILL_MINTOK")) : 384;
+    std::vector<char> own_res(slot_.size(), 0);
+    std::vector<char> ref_src_slot(slot_.size(), 0);
+    if (bp_warm) {
+      std::vector<char> persisted(slot_.size(), 0);
+      bool did_persist = false;
+      const size_t scan_lim = std::min<size_t>(ready_.size(), (size_t)cap_n * 2);
+      for (size_t i = 0; i < scan_lim; ++i) {
+        const Request& rq = ready_[i];
+        const int n = (int)rq.prompt.size();
+        if (n < 1 || n > kBatchWarmMaxCtx || !rq.spans.empty() || Io::cancelled(rq)) continue;
+        unspill(rq.h);
+        if (Session* ex = find(rq.h.session_id)) {
+          if (!flying_.count(rq.h.session_id) && ex->slot >= 0 && fits(ex->slot, need_clamped(rq)))
+            own_res[ex->slot] = 1;
+        } else if (rq.h.base_session_id != 0) {
+          if (Session* src = find(rq.h.base_session_id)) {
+            if (!flying_.count(rq.h.base_session_id) && src->slot >= 0) {
+              ref_src_slot[src->slot] = 1;
+              if (!persisted[src->slot]) {
+                persisted[src->slot] = 1;
+                persist_slot(src->slot, false);
+                did_persist = true;
+              }
+            }
+          }
+        }
+      }
+      if (did_persist) forget_evicted();
+    }
+
     std::vector<Cand> cands;
     std::deque<Request> skipped;
     std::set<uint64_t> seen_sid;
@@ -1040,16 +1097,29 @@ class Server {
       const int big = m_.slot_ctx(0);
       for (int pass = 0; pass < 2; ++pass)
         for (int s = 0; s < ns; ++s)
-          if (!used_slot[s] && !slot_[s] && fits(s, need) && (pass == 1 || m_.slot_ctx(s) < big)) return s;
-      int best = -1;
-      uint64_t oldest = UINT64_MAX;
-      for (int s = 0; s < ns; ++s) {
-        if (used_slot[s] || !fits(s, need) || flying_.count(slot_[s])) continue;
-        const auto it = sess_.find(slot_[s]);
-        const uint64_t u = it == sess_.end() ? 0 : it->second.used;
-        if (u < oldest) best = s, oldest = u;
+          if (!used_slot[s] && !own_res[s] && !slot_[s] && fits(s, need) && (pass == 1 || m_.slot_ctx(s) < big))
+            return s;
+      for (int pass = 0; pass < 2; ++pass) {
+        int best = -1;
+        uint64_t oldest = UINT64_MAX;
+        for (int s = 0; s < ns; ++s) {
+          if (used_slot[s] || own_res[s] || !fits(s, need) || flying_.count(slot_[s])) continue;
+          if (pass == 0 && ref_src_slot[s]) continue;
+          const auto it = sess_.find(slot_[s]);
+          const uint64_t u = it == sess_.end() ? 0 : it->second.used;
+          if (u < oldest) best = s, oldest = u;
+        }
+        if (best >= 0) return best;
       }
-      return best;
+      return -1;
+    };
+
+    auto plan_dec_ok = [](const Session& src, const Plan& pl) -> bool {
+      if (pl.how == kSnap)
+        return std::find(src.enc_snaps.begin(), src.enc_snaps.end(), pl.snap) == src.enc_snaps.end();
+      if (pl.how == kEnd) return std::max(0, pl.q - 127) >= src.end_dec_lo;
+      if (pl.how == kLive) return std::max(0, pl.q - 127) >= src.dec_lo;
+      return true;
     };
 
     while (!ready_.empty() && (int)cands.size() < cap_n) {
@@ -1057,33 +1127,81 @@ class Server {
       ready_.pop_front();
       const fe::SubmitHeader& h = rq.h;
       const int n = (int)rq.prompt.size();
-      bool ok = n >= 1 && n <= max_tok && n < o_.max_ctx && n < o_.snap_every && h.session_id != 0 &&
-                h.max_new_tokens >= 1 && rq.stop.size() <= (size_t)kMaxStop && rq.spans.empty() &&
-                !Io::cancelled(rq) && (h.temperature >= 0.f) && (h.top_p > 0.f && h.top_p <= 1.f) &&
-                !flying_.count(h.session_id) && !seen_sid.count(h.session_id) && !find(h.session_id);
-      if (ok && h.base_session_id != 0) {
-        if (Session* src = find(h.base_session_id)) {
-          const int p = std::min(lcp(src->hist, rq.prompt), n - 1);
-          if (choose(*src, src->slot >= 0, p, n).how != kCold) ok = false;
-        }
-      }
+      bool ok = n >= 1 && n < o_.max_ctx && h.session_id != 0 && h.max_new_tokens >= 1 &&
+                rq.stop.size() <= (size_t)kMaxStop && rq.spans.empty() && !Io::cancelled(rq) &&
+                (h.temperature >= 0.f) && (h.top_p > 0.f && h.top_p <= 1.f) &&
+                !flying_.count(h.session_id) && !seen_sid.count(h.session_id);
       if (ok) {
         for (const int32_t t : rq.prompt)
           if (t < 0 || t >= model::kVocab) { ok = false; break; }
+      }
+      const int need = ok ? need_clamped(rq) : 0;
+      uint64_t src_id = 0;
+      bool is_existing = false, src_live = false;
+      Plan pl{};
+      int s = -1;
+      if (ok) {
+        Session* ex = find(h.session_id);
+        Session* src = ex ? ex : (h.base_session_id ? find(h.base_session_id) : nullptr);
+        if (ex) {
+          is_existing = true;
+          if (!bp_warm || n > kBatchWarmMaxCtx || m_.state_info(ex->h).on_disk) {
+            ok = false;
+          } else if (ex->slot >= 0 && !fits(ex->slot, need)) {
+            ok = false;
+          } else {
+            src_live = (ex->slot >= 0 && !used_slot[ex->slot]);
+            const int p = std::min(lcp(ex->hist, rq.prompt), n - 1);
+            pl = choose(*ex, src_live, p, n);
+            const int new_len = n - pl.q;
+            const bool ced_ok = o_.ced && bp_packed && new_len >= kReplay && new_len <= bp_max_len;
+            if (pl.how == kCold || pl.q <= 0 || new_len < 1 || new_len > max_tok ||
+                (!plan_dec_ok(*ex, pl) && !ced_ok)) {
+              ok = false;
+            } else {
+              src_id = h.session_id;
+              s = src_live ? ex->slot : pick_free(need);
+              if (s < 0) ok = false;
+            }
+          }
+        } else {
+          bool warm_fork = false;
+          if (src) {
+            if (m_.state_info(src->h).on_disk) {
+              ok = false;
+            } else {
+              const int p = std::min(lcp(src->hist, rq.prompt), n - 1);
+              const Plan fpl = choose(*src, false, p, n);
+              if (fpl.how != kCold) {
+                const int new_len = n - fpl.q;
+                const bool ced_ok = o_.ced && bp_packed && new_len >= kReplay && new_len <= bp_max_len;
+                if (bp_warm && n <= kBatchWarmMaxCtx && !flying_.count(h.base_session_id) && fpl.q > 0 &&
+                    new_len >= 1 && new_len <= max_tok && (plan_dec_ok(*src, fpl) || ced_ok)) {
+                  pl = fpl;
+                  src_id = h.base_session_id;
+                  warm_fork = true;
+                } else {
+                  ok = false;
+                }
+              }
+            }
+          }
+          if (ok && !warm_fork) {
+            if (n > max_tok || n >= o_.snap_every) ok = false;
+          }
+          if (ok) {
+            s = pick_free(need);
+            if (s < 0) ok = false;
+          }
+        }
       }
       if (!ok) {
         skipped.push_back(std::move(rq));
         continue;
       }
-      const int need = need_clamped(rq);
-      const int s = pick_free(need);
-      if (s < 0) {
-        skipped.push_back(std::move(rq));
-        continue;
-      }
       used_slot[s] = 1;
       seen_sid.insert(h.session_id);
-      cands.push_back(Cand{std::move(rq), s, need});
+      cands.push_back(Cand{std::move(rq), s, need, src_id, is_existing, src_live, pl});
     }
     if ((int)cands.size() < min_n) {
       for (auto it = cands.rbegin(); it != cands.rend(); ++it) ready_.push_front(std::move(it->rq));
@@ -1097,11 +1215,13 @@ class Server {
     forget_evicted();
     std::vector<Flight> fl(N);
     std::vector<Session*> S(N, nullptr);
+    std::vector<int> src_pfs(N, 0);
     std::vector<BatchEntry> e(N);
     std::vector<std::vector<int32_t>> toks(N);
-    int total_tok = 0;
+    int total_tok = 0, n_warm = 0;
     static const int force_ntop = getenv("DSGB10_FORCE_NTOP") ? atoi(getenv("DSGB10_FORCE_NTOP")) : 0;
     static const bool copy_on = CopyKnobs::get().on && m_.spec_copy();
+    static const bool delta_on = copy_on && CopyKnobs::get().delta;
 
     for (int k = 0; k < N; ++k) {
       Flight& f = fl[k];
@@ -1120,6 +1240,12 @@ class Server {
 
       const int s = cands[k].slot;
       const int n = (int)f.rq.prompt.size();
+      const Plan pl = cands[k].pl;
+      const int q = pl.q;
+      if (q > 0) ++n_warm;
+      Session* sp = cands[k].is_existing ? find(h.session_id) : nullptr;
+      Session* src = cands[k].src_id ? find(cands[k].src_id) : nullptr;
+      src_pfs[k] = src ? src->pf : 0;
       std::vector<StateOp> v;
       if (slot_[s] && slot_[s] != h.session_id) {
         if (Session* y = find(slot_[s])) {
@@ -1128,28 +1254,60 @@ class Server {
         }
         slot_[s] = 0;
       }
-      Session ns;
-      ns.h = next_h_++;
-      Session* sp = &sess_.emplace(h.session_id, std::move(ns)).first->second;
-      sp->lo = sp->clo = sp->w = sp->dec_lo = sp->pf = 0;
+      if (!sp) {
+        Session ns;
+        ns.h = next_h_++;
+        sp = &sess_.emplace(h.session_id, std::move(ns)).first->second;
+      }
+      if (src && pl.how != kCold) {
+        if (!cands[k].src_live && q > 0) v.push_back({kStLoad, src->h, q, 0});
+        if (pl.how == kSnap) v.push_back({kStRestore, src->h, pl.snap, 0});
+        if (pl.how == kEnd) v.push_back({kStRestoreEnd, src->h, 0, 0});
+        if (src != sp) v.push_back({kStCopySnaps, src->h, sp->h, q});
+        else v.push_back({kStDrop, sp->h, q, 0});
+      }
+      if (pl.how == kCold) sp->lo = sp->clo = sp->w = 0;
+      else if (pl.how == kSnap) sp->lo = pl.snap - 128, sp->clo = q, sp->w = q;
+      else if (pl.how == kEnd) sp->lo = src->end_lo, sp->clo = src->end_clo, sp->w = src->end_w;
+      else sp->lo = src->lo, sp->clo = src->clo, sp->w = src->w;
       slot_[s] = h.session_id;
       sp->slot = s;
       sp->used = ++clock_;
       sp->t_used = unix_now();
+      sp->hist.assign(f.rq.prompt.begin(), f.rq.prompt.begin() + q);
+      if (sp->pe_snap > q) sp->pe_snap = -1;
+      if (src && src != sp && pl.how != kCold) sp->enc_snaps = src->enc_snaps;
+      sp->enc_snaps.erase(std::remove_if(sp->enc_snaps.begin(), sp->enc_snaps.end(), [q](int x) { return x > q; }),
+                          sp->enc_snaps.end());
+      sp->dec_lo = !src || pl.how == kCold ? 0
+                 : pl.how == kSnap         ? std::max(0, q - 127)
+                 : pl.how == kEnd          ? src->end_dec_lo
+                                           : src->dec_lo;
+      f.q = q;
+      f.pl = pl;
       S[k] = sp;
 
       Cmd c{};
       c.op = kCmdTokens;
       c.slot = s;
-      c.pos0 = 0;
-      c.n = n;
+      c.pos0 = copy_on ? 0 : std::max(0, q - 3);
+      if (delta_on && q > 3) {
+        const std::vector<int32_t>& hh = m_.history(s);
+        const int lim = std::min<int>((int)hh.size(), std::max(0, q - 3));
+        int L = 0;
+        while (L < lim && hh[L] == f.rq.prompt[L]) ++L;
+        c.pos0 = L;
+        c.delta = 1;
+        c.hist_hash = copy_hist_hash(hh.data(), L);
+      }
+      c.n = n - c.pos0;
       c.n_pred = copy_on ? (int)f.rq.pred.size() : 0;
       if (v.size() > (size_t)kMaxOps) die("serve: %zu state ops in batch_start", v.size());
       c.n_ops = (int)v.size();
       std::copy(v.begin(), v.end(), c.ops);
       issue(c);
-      bcast_payload(ring_, f.rq.prompt.data(), (size_t)n * 4, 0);
-      m_.set_tokens(0, n, f.rq.prompt.data());
+      bcast_payload(ring_, f.rq.prompt.data() + c.pos0, (size_t)c.n * 4, 0);
+      m_.set_tokens(c.pos0, c.n, f.rq.prompt.data() + c.pos0);
       if (copy_on) {
         if (c.n_pred > 0) bcast_payload(ring_, f.rq.pred.data(), f.rq.pred.size() * 4, 0);
         set_prediction(s, f.rq.pred.data(), c.n_pred);
@@ -1157,64 +1315,105 @@ class Server {
 
       e[k].slot = s;
       e[k].handle = sp->h;
-      e[k].pos0 = 0;
-      e[k].max_new = n;
+      e[k].pos0 = q;
+      e[k].max_new = n - q;
       e[k].limit = m_.slot_ctx(s);
       e[k].sp = f.sp;
-      toks[k] = f.rq.prompt;
-      total_tok += n;
+      toks[k].assign(f.rq.prompt.begin() + q, f.rq.prompt.end());
+      total_tok += n - q;
     }
 
-    static const bool bp_accept = !getenv("DSGB10_BATCH_PREFILL_ACCEPT") || atoi(getenv("DSGB10_BATCH_PREFILL_ACCEPT")) != 0;
-    static const bool bp_packed = !getenv("DSGB10_BATCH_PREFILL_PACKED") || atoi(getenv("DSGB10_BATCH_PREFILL_PACKED")) != 0;
-    static const int bp_max_len = [] {
-      const char* s = getenv("DSGB10_BATCH_PREFILL_MAXLEN");
-      int v = s ? atoi(s) : 1024;
-      return std::max(128, std::min(1024, v));
-    }();
-    static const int bp_min_tok = getenv("DSGB10_BATCH_PREFILL_MINTOK") ? atoi(getenv("DSGB10_BATCH_PREFILL_MINTOK")) : 384;
-    int max_len = 0, min_len = e[0].max_new;
+    int max_len = 0, min_len = e[0].max_new, n_ced_need = 0;
     for (int k = 0; k < N; ++k) {
       max_len = std::max(max_len, e[k].max_new);
       min_len = std::min(min_len, e[k].max_new);
+      if (o_.ced && e[k].max_new >= kReplay) ++n_ced_need;
     }
-    const bool use_packed = bp_packed && N >= 2 && min_len >= 4 && total_tok >= bp_min_tok && max_len <= bp_max_len;
+    const int eff_min_tok = n_warm > 0 ? std::min(bp_min_tok, 256) : bp_min_tok;
+    const bool use_packed = bp_packed && N >= 2 && (n_warm > 0 || min_len >= 4) &&
+                            (total_tok >= eff_min_tok || n_ced_need > 0) && max_len <= bp_max_len;
 
     std::vector<int32_t> tok0(N, 0);
     std::vector<char> sent(N, 0);
+    std::vector<char> used_ced(N, 0);
     if (use_packed) {
       const int pcap = m_.prefill_cap();
-      for (int b0 = 0; b0 < N; ) {
-        int b1 = b0, sub_tok = 0;
-        while (b1 < N && (b1 == b0 || sub_tok + e[b1].max_new <= pcap)) {
-          sub_tok += e[b1].max_new;
-          ++b1;
-        }
-        std::vector<BatchEntry> sub_e(e.begin() + b0, e.begin() + b1);
-        std::vector<std::vector<int32_t>> sub_t(toks.begin() + b0, toks.begin() + b1);
-        Cmd bc{};
-        bc.op = kCmdBatchPrefill;
-        bc.rows = sub_tok;
-        bc.n = b1 - b0;
-        bc.slot = sub_e[0].slot;
-        bc.flags = bp_accept && m_.spec_batch_entries() >= 2 ? model::kFlagSpecAccept : 0;
-        issue(bc);
-        bcast_tf(ring_, bc, sub_e, sub_t, 0);
-        batch_prefill_packed(m_, bc, sub_e, sub_t, wd_, [&](int k, const model::SampleOut& o, int row) {
-          Flight& f = fl[b0 + k];
-          f.t_first = now_s();
-          if (!Io::cancelled(f.rq)) {
-            tok0[b0 + k] = o.row[row].token;
-            tokens(f.rq, o, row);
-            f.out.push_back(tok0[b0 + k]);
-            sent[b0 + k] = 1;
-          }
-        });
-        b0 = b1;
+      std::vector<int> idx_ced, idx_ex;
+      for (int k = 0; k < N; ++k) {
+        if (o_.ced && e[k].max_new >= kReplay) idx_ced.push_back(k);
+        else idx_ex.push_back(k);
       }
+      auto run_packed_group = [&](const std::vector<int>& idxs, bool do_ced) {
+        const int G_n = (int)idxs.size();
+        const int max_sub_n = do_ced ? std::max(1, pcap / kReplay) : G_n;
+        for (int b0 = 0; b0 < G_n; ) {
+          int b1 = b0, sub_tok = 0;
+          while (b1 < G_n && (b1 == b0 || (sub_tok + e[idxs[b1]].max_new <= pcap && (b1 - b0) < max_sub_n))) {
+            sub_tok += e[idxs[b1]].max_new;
+            ++b1;
+          }
+          const int sub_n = b1 - b0;
+          std::vector<BatchEntry> sub_e(sub_n);
+          std::vector<std::vector<int32_t>> sub_t(sub_n);
+          for (int i = 0; i < sub_n; ++i) {
+            sub_e[i] = e[idxs[b0 + i]];
+            sub_t[i] = toks[idxs[b0 + i]];
+          }
+          if (sub_tok >= 4) {
+            Cmd bc{};
+            bc.op = kCmdBatchPrefill;
+            bc.rows = sub_tok;
+            bc.n = sub_n;
+            bc.slot = sub_e[0].slot;
+            bc.flags = (bp_accept && m_.spec_batch_entries() >= 2 ? model::kFlagSpecAccept : 0) |
+                       (do_ced ? model::kFlagPrefillCed : 0);
+            issue(bc);
+            bcast_tf(ring_, bc, sub_e, sub_t, 0);
+            batch_prefill_packed(m_, bc, sub_e, sub_t, wd_, [&](int i, const model::SampleOut& o, int row) {
+              const int gk = idxs[b0 + i];
+              Flight& f = fl[gk];
+              f.t_first = now_s();
+              if (do_ced) used_ced[gk] = 1;
+              if (!Io::cancelled(f.rq)) {
+                tok0[gk] = o.row[row].token;
+                tokens(f.rq, o, row);
+                f.out.push_back(tok0[gk]);
+                sent[gk] = 1;
+              }
+            });
+          } else {
+            const int G = std::max(1, std::min<int>(model::kMaxSessRows, model::kMaxRows / sub_n));
+            Cmd bc{};
+            bc.op = kCmdBatchTf;
+            bc.rows = G;
+            bc.n = sub_n;
+            bc.slot = sub_e[0].slot;
+            bc.flags = model::kFlagNoHead | (bp_accept && m_.spec_batch_entries() >= 2 ? model::kFlagSpecAccept : 0);
+            issue(bc);
+            bcast_tf(ring_, bc, sub_e, sub_t, 0);
+            std::vector<int> seen(sub_n, 0);
+            batch_tf_loop(m_, bc, sub_e, sub_t, wd_, [&](int i, const model::SampleOut& o, int row) {
+              if (++seen[i] == sub_e[i].max_new) {
+                const int gk = idxs[b0 + i];
+                Flight& f = fl[gk];
+                f.t_first = now_s();
+                if (!Io::cancelled(f.rq)) {
+                  tok0[gk] = o.row[row].token;
+                  tokens(f.rq, o, row);
+                  f.out.push_back(tok0[gk]);
+                  sent[gk] = 1;
+                }
+              }
+            });
+          }
+          b0 = b1;
+        }
+      };
+      if (!idx_ced.empty()) run_packed_group(idx_ced, true);
+      if (!idx_ex.empty()) run_packed_group(idx_ex, false);
       const double dt_ms = 1e3 * (now_s() - t_batch0);
-      std::printf("serve: batch_prefill_packed %d requests (%d tokens, max_len=%d) in %.1f ms (%.0f tok/s)\n",
-                  N, total_tok, max_len, dt_ms, total_tok / std::max(1e-6, dt_ms * 1e-3));
+      std::printf("serve: batch_prefill_packed %d requests (%d warm, %zu ced, %d new tokens, max_len=%d) in %.1f ms (%.0f tok/s)\n",
+                  N, n_warm, idx_ced.size(), total_tok, max_len, dt_ms, total_tok / std::max(1e-6, dt_ms * 1e-3));
     } else {
       const int G = std::max(1, std::min<int>(model::kMaxSessRows, model::kMaxRows / N));
       Cmd bc{};
@@ -1239,8 +1438,8 @@ class Server {
         }
       });
       const double dt_ms = 1e3 * (now_s() - t_batch0);
-      std::printf("serve: batch_prefill %d requests (%d tokens, G=%d) in %.1f ms (%.0f tok/s)\n",
-                  N, total_tok, G, dt_ms, total_tok / std::max(1e-6, dt_ms * 1e-3));
+      std::printf("serve: batch_prefill %d requests (%d warm, %d new tokens, G=%d) in %.1f ms (%.0f tok/s)\n",
+                  N, n_warm, total_tok, G, dt_ms, total_tok / std::max(1e-6, dt_ms * 1e-3));
     }
 
     for (int k = 0; k < N; ++k) {
@@ -1248,7 +1447,8 @@ class Server {
       const int n = (int)f.rq.prompt.size();
       S[k]->hist.assign(f.rq.prompt.begin(), f.rq.prompt.end());
       S[k]->w = std::max(S[k]->w, n);
-      S[k]->dec_lo = 0;
+      S[k]->pf = use_packed && f.q <= src_pfs[k] ? n : std::min(src_pfs[k], f.q);
+      if (used_ced[k]) S[k]->dec_lo = n - kReplay;
       if (!sent[k] || Io::cancelled(f.rq)) {
         ended(f, fe::kCancelled);
         continue;

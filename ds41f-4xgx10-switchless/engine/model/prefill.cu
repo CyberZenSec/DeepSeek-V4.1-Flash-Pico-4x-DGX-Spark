@@ -123,8 +123,9 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.oqa = dalloc<uint8_t>((size_t)M4 * kOPart);
   p.osa = dalloc<uint8_t>((size_t)M4 * kOPart / 32);
   p.gath = dalloc<uint8_t>((size_t)kRanks * kDim * 2);
-  p.lin_kv = dalloc<uint8_t>((size_t)(M + 127) * kHead);
-  p.lin_sc = dalloc<uint8_t>((size_t)(M + 127) * kHead / 32);
+  const size_t lin_cap = (size_t)M + (size_t)ops::kMaxSess * (attn::kWindow - 1);
+  p.lin_kv = dalloc<uint8_t>(lin_cap * kHead);
+  p.lin_sc = dalloc<uint8_t>(lin_cap * kHead / 32);
   p.tok = dalloc<int>(M);
   p.pos = dalloc<int>(M);
   p.seg_base = dalloc<int>(M4);
@@ -134,7 +135,9 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
   p.acc_slot_d = dalloc<int>(M4);
   p.pb_last_d = dalloc<int>(ops::kMaxSess);
   p.pb_owner_d = dalloc<int>(ops::kMaxSess);
-  p.pb_meta_h = halloc<int>(6 * M4 + 2 * ops::kMaxSess);
+  p.pb_pre_d = dalloc<int>(4 * ops::kMaxSess);
+  p.pb_win_lo_d = dalloc<int>(M4);
+  p.pb_meta_h = halloc<int>(11 * M4 + 6 * ops::kMaxSess);
   p.ridx = dalloc<int>((size_t)M4 * kTopK);
   p.counters = dalloc<int>(Q);
   p.topk_mine = dalloc<int>((size_t)Q * kIdxTopk);
@@ -1123,7 +1126,8 @@ __global__ void k_pick_owner_rows(const __nv_bfloat16* gath, const int* owner, i
 }
 }  // namespace
 
-void Model::Impl::prefill_engram_batch(int N, const int* off, const int* lens, const int32_t* tokens, int M, int set) {
+void Model::Impl::prefill_engram_batch(int N, const int* slots, const int* off, const int* lens, const int32_t* tokens,
+                                       int M, int set, const int* pos0) {
   Prefill& p = *pf;
   p.e_pos0[set] = -1, p.e_n[set] = 0;
   if (!store) return;
@@ -1131,9 +1135,18 @@ void Model::Impl::prefill_engram_batch(int N, const int* off, const int* lens, c
     while (__atomic_load_n(&p.e_done[i], __ATOMIC_ACQUIRE) < p.e_wait[i]) {
     }
   p.ids[set].resize((size_t)M * 2 * kEngramCols);
-  for (int k = 0; k < N; ++k)
-    engram::hash_positions(*emap, tokens + off[k], nullptr, 0, lens[k],
-                           p.ids[set].data() + (size_t)off[k] * 2 * kEngramCols);
+  for (int k = 0; k < N; ++k) {
+    const int p0 = pos0 ? pos0[k] : 0;
+    uint32_t* dst = p.ids[set].data() + (size_t)off[k] * 2 * kEngramCols;
+    if (p0 > 0) {
+      const std::vector<int32_t>& hh = hist_of(unit_of[slots[k]]);
+      if ((int)hh.size() < p0 + lens[k])
+        die("prefill_engram_batch: slot %d hist %zu < %d", slots[k], hh.size(), p0 + lens[k]);
+      engram::hash_positions(*emap, hh.data(), nullptr, p0, lens[k], dst);
+    } else {
+      engram::hash_positions(*emap, tokens + off[k], nullptr, 0, lens[k], dst);
+    }
+  }
   for (int e = 0; e < 2; ++e) {
     engram::CellMap cm;
     cm.build(store->split(), e, p.ids[set].data(), M);
@@ -1161,13 +1174,21 @@ static __global__ void k_fill_batch_topk(int* __restrict__ tk, const int* __rest
   tk[i] = j < (pos[r] + 1) / ratio ? j : -1;
 }
 
-void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const int* lens, const int* slots) {
+void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const int* lens, const int* slots,
+                                    const int* pos0, bool any_warm, const int* win_lo_d) {
   NVTX_RANGE("attn_pb L%02d", L);
   Prefill& p = *pf;
   const LayerW& w = lw[L];
   const PLayer& g = p.pl[L];
   const int Q = p.rq, r0 = p.r0, n = p.n;
-  const int ncomp = kv_src(L) ? (ratio_of(L) > 1 ? 2 : 1) : 0;
+  const bool ced_rep = (win_lo_d != nullptr);
+  const int ncomp = (!ced_rep && kv_src(L)) ? (ratio_of(L) > 1 ? 2 : 1) : 0;
+  int max_end = 0;
+  for (int k = 0; k < N; ++k) max_end = std::max(max_end, (pos0 ? pos0[k] : 0) + lens[k]);
+  const int ratio = L >= 2 ? ratio_of(L) : 0;
+  const int max_nc = ratio > 0 ? max_end / ratio : 0;
+  const int kmax = max_nc > 0 ? std::min(kIdxTopk, (max_nc + 63) & ~63) : 0;
+  const bool need_idx = max_nc > kIdxTopk && idx_src(L);
   if (n > 0) {
     const dsk::Fp8Seg seg[2] = {{g.wqa, g.sqa, p.qa + (size_t)r0 * kQLora, kQLora},
                                 {g.wkv, g.skv, p.kvx + (size_t)r0 * kHead, kHead}};
@@ -1201,24 +1222,30 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
     comm::allgather_multi(ch, ag, 1 + ncomp, p.cs, kRsBlocks);
     if (n > 0) {
       attn::q_norm(U(p.qa + (size_t)r0 * kQLora), U(w.q_norm), U(p.qr), n, st);
+      if (need_idx) {
+        dsk::act_quant(p.qr, n, kQLora, p.qq, p.qs, st);
+        const dsk::Fp8Seg iqs{w.ix_wqb, w.ix_sqb, p.iq, kIdxQ};
+        dsk::gemm_fp8_p(p.qq, p.qs, n, &iqs, 1, kQLora, st);
+        dsk::gemm_bf16_p(p.y, n, w.p_wproj, kIdxHeads, kDim, p.wpf, st);
+        ops::round_bf16(p.wpf, (size_t)n * kIdxHeads, st);
+      }
       if (g.wqb_4) {
         dsk::quant_mxf4_perm_p(p.qr, n, kQLora, p.qq, p.qs, st);
         dsk::gemm_mxf4_k64_p(p.qq, p.qs, n, g.wqb_4, g.sqb_4, kRanks * kQ, kQLora, p.q, st);
       } else {
-        dsk::act_quant(p.qr, n, kQLora, p.qq, p.qs, st);
+        if (!need_idx) dsk::act_quant(p.qr, n, kQLora, p.qq, p.qs, st);
         const dsk::Fp8Seg qseg{g.wqb, g.sqb, p.q, kRanks * kQ};
         dsk::gemm_fp8_p(p.qq, p.qs, n, &qseg, 1, kQLora, st);
       }
     }
     rs_join(p, st);
-    attn::kv_write_packed(U(p.kvx), U(w.kv_norm), p.pos, tab, p.lin_kv, p.lin_sc, ring_win, M, st, p.seg_len);
+    if (any_warm)
+      attn::kv_copy_ring_prefix(ring_win, p.pb_pre_d, p.pb_pre_d + N, p.pb_pre_d + 2 * N, p.pb_pre_d + 3 * N, N,
+                                p.lin_kv, p.lin_sc, st);
+    attn::kv_write_packed(U(p.kvx), U(w.kv_norm), p.pos, tab, p.lin_kv, p.lin_sc, ring_win, M, st, p.seg_len,
+                          any_warm ? p.seg_base : nullptr);
     emit_comp();
     if (n > 0) {
-      int max_len = 0;
-      for (int k = 0; k < N; ++k) max_len = std::max(max_len, lens[k]);
-      const int ratio = L >= 2 ? ratio_of(L) : 0;
-      const int max_nc = ratio > 0 ? max_len / ratio : 0;
-      const int kmax = max_nc > 0 ? std::min(kIdxTopk, (max_nc + 63) & ~63) : 0;
       attn::Compressed ckv{};
       const int* tk = nullptr;
       if (kmax > 0) {
@@ -1227,7 +1254,17 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
         ckv.slot = p.slot_d + r0;
         ckv.kv_stride = kvs0[kslot].ckv_stride();
         ckv.sc_stride = kvs0[kslot].csc_stride();
-        if (kv_src(L)) {
+        if (need_idx) {
+          static_assert(kSpecLayer0 > 36, "p.keys shared between batch indexer (L<=36) and main_hidden (L>=37)");
+          attn::IndexKeys ik = kvs0[kslot].keys();
+          ik.slot = p.slot_d + r0;
+          ik.k_stride = kvs0[kslot].ik_stride();
+          ik.sc_stride = kvs0[kslot].iksc_stride();
+          const int kstr = (max_nc + attn::kScoreAlign - 1) / attn::kScoreAlign * attn::kScoreAlign;
+          const attn::IndexSel top{kIdxTopk, p.topk[0], nullptr, kIdxTopk};
+          attn::index_fused(U(p.iq), p.wpf, p.pos + r0, rope_yarn, n, ratio, ik, attn::IndexScan{}, max_nc,
+                            p.keys, kstr, nullptr, 0, top, attn::IndexSel{}, p.counters, false, st);
+        } else if (max_nc <= kIdxTopk && kv_src(L)) {
           const size_t tot = (size_t)n * kmax;
           k_fill_batch_topk<<<(unsigned)((tot + 255) / 256), 256, 0, st>>>(p.topk[0], p.pos + r0, n, ratio, kmax);
           CUDA_CHECK(cudaGetLastError());
@@ -1265,19 +1302,18 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
                              {p.ckvf + (size_t)r0 * kHead, p.ckvf, (size_t)Q * kHead * 4},
                              {p.cscf + (size_t)r0 * kHead, p.cscf, (size_t)Q * kHead * 4}};
   comm::allgather_multi(ch, ag, 2 + ncomp, st);
-  attn::kv_write_packed(U(p.kvx), U(w.kv_norm), p.pos, tab, p.lin_kv, p.lin_sc, ring_win, M, st, p.seg_len);
+  if (any_warm)
+    attn::kv_copy_ring_prefix(ring_win, p.pb_pre_d, p.pb_pre_d + N, p.pb_pre_d + 2 * N, p.pb_pre_d + 3 * N, N,
+                              p.lin_kv, p.lin_sc, st);
+  attn::kv_write_packed(U(p.kvx), U(w.kv_norm), p.pos, tab, p.lin_kv, p.lin_sc, ring_win, M, st, p.seg_len,
+                        any_warm ? p.seg_base : nullptr);
   emit_comp();
   static const bool rep_fp4 = getenv("DSGB10_PF_REPLAY_FP4") && atoi(getenv("DSGB10_PF_REPLAY_FP4")) != 0;
   const bool use_rep_fp4 = rep_fp4 && p.dense_fp4 && L >= 20 && L < kLayers - 1 && w.wqb_4 && w.wob_4;
-  int max_len = 0;
-  for (int k = 0; k < N; ++k) max_len = std::max(max_len, lens[k]);
-  const int ratio = L >= 2 ? ratio_of(L) : 0;
-  const int max_nc = ratio > 0 ? max_len / ratio : 0;
-  const int kmax = max_nc > 0 ? std::min(kIdxTopk, (max_nc + 63) & ~63) : 0;
-  const bool need_idx = max_nc > kIdxTopk && idx_src(L);
   auto run_batch_idx = [&] {
     if (!need_idx) return;
     if (n > 0) {
+      static_assert(kSpecLayer0 > 36, "p.keys shared between batch indexer (L<=36) and main_hidden (L>=37)");
       const dsk::Fp8Seg qs{w.ix_wqb, w.ix_sqb, p.iq, kIdxQ};
       const size_t qoff = (size_t)r0 * kQLora;
       dsk::gemm_fp8_p(p.qq + qoff, p.qs + qoff / 32, n, &qs, 1, kQLora, st);
@@ -1289,10 +1325,9 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
       ik.k_stride = kvs0[kslot].ik_stride();
       ik.sc_stride = kvs0[kslot].iksc_stride();
       const int kstr = (max_nc + attn::kScoreAlign - 1) / attn::kScoreAlign * attn::kScoreAlign;
-      const attn::IndexSel top{kIdxTopk, p.topk_mine, p.topkey, kIdxTopk};
+      const attn::IndexSel top{kIdxTopk, p.topk_mine, nullptr, kIdxTopk};
       attn::index_fused(U(p.iq), p.wpf, p.pos + r0, rope_yarn, n, ratio, ik, attn::IndexScan{}, max_nc,
-                        reinterpret_cast<uint16_t*>(p.pool), kstr, nullptr, 0, top, attn::IndexSel{},
-                        p.counters, false, st);
+                        p.keys, kstr, nullptr, 0, top, attn::IndexSel{}, p.counters, false, st);
     }
     comm::allgather(ch, p.topk_mine, p.topk[0], (size_t)Q * kIdxTopk * 4, st);
   };
@@ -1326,7 +1361,7 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
       }
       tk = p.topk[0];
     }
-    dsk::sparse_attn_p(U(p.q), p.pos, M, tab, lin_win, ckv, tk, kmax, w.sink, U(p.o), st, 0, p.seg_base);
+    dsk::sparse_attn_p(U(p.q), p.pos, M, tab, lin_win, ckv, tk, kmax, w.sink, U(p.o), st, 0, p.seg_base, win_lo_d);
   }
   if (use_rep_fp4) {
     uint8_t* o8q = reinterpret_cast<uint8_t*>(p.part);
@@ -1359,64 +1394,110 @@ void Model::Impl::attention_p_batch(int L, int M, int N, const int* off, const i
 }
 
 uint64_t Model::Impl::prefill_batch(int N, const int* slots, const int* lens, const int32_t* tokens,
-                                    const Sampling* sp, bool spec_accept) {
-  NVTX_RANGE("prefill_batch N=%d", N);
+                                    const Sampling* sp, bool spec_accept, const int* pos0, bool ced) {
+  NVTX_RANGE("prefill_batch N=%d%s", N, ced ? " ced" : "");
   if (!bound) die("model: prefill_batch before bind");
   dsk::l2pf_tune_poll();
   prefill_alloc();
   Prefill& p = *pf;
   if (N < 1 || N > ops::kMaxSess) die("model: prefill_batch N=%d", N);
   if (opt.first_layer != 0 || opt.n_layers != kLayers) die("model: prefill_batch runs the whole model");
-  std::vector<int> off(N + 1, 0);
+  std::vector<int> off(N + 1, 0), lin_off(N + 1, 0), pre(N, 0);
+  bool any_warm = false;
   for (int k = 0; k < N; ++k) {
-    if (slots[k] < 0 || slots[k] >= nslots || lens[k] < 1 || lens[k] > 2 * kIdxTopk || lens[k] >= slot_ctx_[slots[k]])
-      die("model: prefill_batch entry %d: slot %d len %d", k, slots[k], lens[k]);
+    const int p0 = pos0 ? pos0[k] : 0;
+    const int end = p0 + lens[k];
+    if (slots[k] < 0 || slots[k] >= nslots || p0 < 0 || lens[k] < (ced ? kReplay : 1) || end > kPoolBlocks * 8 ||
+        end >= slot_ctx_[slots[k]])
+      die("model: prefill_batch entry %d: slot %d pos0 %d len %d ced %d", k, slots[k], p0, lens[k], (int)ced);
+    if (p0 > 0) any_warm = true;
+    pre[k] = std::min(p0, attn::kWindow - 1);
     off[k + 1] = off[k] + lens[k];
+    lin_off[k + 1] = lin_off[k] + pre[k] + lens[k];
   }
   const int M = off[N];
-  if (M < 4 || M > p.cap) die("model: prefill_batch M=%d (cap %d)", M, p.cap);
+  const int M_rep = ced ? N * kReplay : M;
+  const int lin_cap = p.cap + ops::kMaxSess * (attn::kWindow - 1);
+  if (M < 4 || M > p.cap || M_rep > p.cap || lin_off[N] > lin_cap)
+    die("model: prefill_batch M=%d M_rep=%d lin=%d (cap %d/%d)", M, M_rep, lin_off[N], p.cap, lin_cap);
   drain();
   dsk::prefill_tune_poll();
   const int set = 1 - p.e_last;
-  prefill_engram_batch(N, off.data(), lens, tokens, M, set);
+  prefill_engram_batch(N, slots, off.data(), lens, tokens, M, set, pos0);
   p.e_last = set;
 
   const int Q = q_rows(M), r0 = rank * Q, n = std::max(0, std::min(Q, M - r0));
+  const int Q_rep = ced ? q_rows(M_rep) : Q;
+  const int r0_rep = rank * Q_rep, n_rep = std::max(0, std::min(Q_rep, M_rep - r0_rep));
   p.rq = Q, p.r0 = r0, p.n = n, p.a_cur = 0, p.ced_end = -1;
-  const int M4 = 4 * Q;
-  // Pinned metadata layout: pos[M], seg_base[M], seg_len[M], slot[M], acc_pos[M4], acc_slot[M4], last[N], owner[N]
+  // Pinned metadata layout: pos[M], seg_base[M], seg_len[M], slot[M], acc_pos[4*Q_rep], acc_slot[4*Q_rep],
+  // last[N], owner[N], pre[4*N], and (if ced) rep_pos/seg/slen/slot/wlo [M_rep] each.
   int* pos_h = p.pb_meta_h;
   int* seg_h = pos_h + M;
   int* slen_h = seg_h + M;
   int* slot_h = slen_h + M;
   int* acc_pos_h = slot_h + M;
-  int* acc_slot_h = acc_pos_h + M4;
-  int* last_h = acc_slot_h + M4;
+  int* acc_slot_h = acc_pos_h + 4 * Q_rep;
+  int* last_h = acc_slot_h + 4 * Q_rep;
   int* owner_h = last_h + N;
+  int* pre_h = owner_h + N;
+  int* rep_pos_h = pre_h + 4 * N;
+  int* rep_seg_h = rep_pos_h + M_rep;
+  int* rep_slen_h = rep_seg_h + M_rep;
+  int* rep_slot_h = rep_slen_h + M_rep;
+  int* rep_wlo_h = rep_slot_h + M_rep;
+  std::vector<int> rep_off, rep_lens, rep_pos0;
+  if (ced) rep_off.resize(N), rep_lens.resize(N, kReplay), rep_pos0.resize(N);
   for (int k = 0; k < N; ++k) {
     const int u = unit_of[slots[k]];
+    const int p0 = pos0 ? pos0[k] : 0;
+    const int sbase = lin_off[k] - (p0 - pre[k]);
+    const int end = p0 + lens[k];
     for (int j = 0; j < lens[k]; ++j) {
       const int gr = off[k] + j;
-      pos_h[gr] = j;
-      seg_h[gr] = off[k];
-      slen_h[gr] = lens[k];
+      pos_h[gr] = p0 + j;
+      seg_h[gr] = sbase;
+      slen_h[gr] = end;
       slot_h[gr] = u;
     }
-    last_h[k] = off[k] + lens[k] - 1;
-    owner_h[k] = last_h[k] / Q;
+    if (ced) {
+      const int wlo = end - kReplay;
+      rep_off[k] = k * kReplay;
+      rep_pos0[k] = wlo;
+      for (int j = 0; j < kReplay; ++j) {
+        const int gr = k * kReplay + j;
+        rep_pos_h[gr] = wlo + j;
+        rep_seg_h[gr] = k * kReplay - wlo;
+        rep_slen_h[gr] = end;
+        rep_slot_h[gr] = u;
+        rep_wlo_h[gr] = wlo;
+      }
+      last_h[k] = k * kReplay + kReplay - 1;
+      owner_h[k] = last_h[k] / Q_rep;
+    } else {
+      last_h[k] = off[k] + lens[k] - 1;
+      owner_h[k] = last_h[k] / Q;
+    }
+    pre_h[k] = lin_off[k];
+    pre_h[N + k] = p0;
+    pre_h[2 * N + k] = pre[k];
+    pre_h[3 * N + k] = u;
   }
-  // Pre-pack accept_wide chunk order: only tail <= kRing positions per session (avoids ring wrap race for len > 256)
+  // Pre-pack accept_wide chunk order: only tail <= kRing positions per session (runs on final pass M_rep / Q_rep)
+  const int* f_pos_h = ced ? rep_pos_h : pos_h;
+  const int* f_slen_h = ced ? rep_slen_h : slen_h;
+  const int* f_slot_h = ced ? rep_slot_h : slot_h;
   int acc_w = 0;
   std::vector<char> acc_chunk_live;
-  for (int off_r = 0; off_r < Q; off_r += 64) {
-    const int m_r = std::min(64, Q - off_r);
+  for (int off_r = 0; off_r < Q_rep; off_r += 64) {
+    const int m_r = std::min(64, Q_rep - off_r);
     char live = 0;
     for (int rr = 0; rr < kRanks; ++rr) {
       for (int j = 0; j < m_r; ++j) {
-        const int gr = rr * Q + off_r + j;
-        if (gr < M && (slen_h[gr] - pos_h[gr]) <= attn::kRing) {
-          acc_pos_h[acc_w] = pos_h[gr];
-          acc_slot_h[acc_w] = slot_h[gr];
+        const int gr = rr * Q_rep + off_r + j;
+        if (gr < M_rep && (f_slen_h[gr] - f_pos_h[gr]) <= attn::kRing) {
+          acc_pos_h[acc_w] = f_pos_h[gr];
+          acc_slot_h[acc_w] = f_slot_h[gr];
           live = 1;
         } else {
           acc_pos_h[acc_w] = -1;
@@ -1437,13 +1518,16 @@ uint64_t Model::Impl::prefill_batch(int N, const int* slots, const int* lens, co
   CUDA_CHECK(cudaMemcpyAsync(p.slot_d, slot_h, (size_t)M * 4, cudaMemcpyHostToDevice, st));
   CUDA_CHECK(cudaMemcpyAsync(p.pb_last_d, last_h, (size_t)N * 4, cudaMemcpyHostToDevice, st));
   CUDA_CHECK(cudaMemcpyAsync(p.pb_owner_d, owner_h, (size_t)N * 4, cudaMemcpyHostToDevice, st));
+  if (any_warm)
+    CUDA_CHECK(cudaMemcpyAsync(p.pb_pre_d, pre_h, (size_t)(4 * N) * 4, cudaMemcpyHostToDevice, st));
   const bool do_spec = spec_accept && spec && spec->draft && spec->acc_pos && spec->bents >= 2;
   if (do_spec) {
     CUDA_CHECK(cudaMemcpyAsync(p.acc_pos_d, acc_pos_h, (size_t)acc_w * 4, cudaMemcpyHostToDevice, st));
     CUDA_CHECK(cudaMemcpyAsync(p.acc_slot_d, acc_slot_h, (size_t)acc_w * 4, cudaMemcpyHostToDevice, st));
   }
   if (n > 0) ops::embed(embed, p.tok + r0, n, p.x, p.pm, st);
-  for (int L = 0; L < kLayers; ++L) {
+  const int enc_end = ced ? 20 : kLayers;
+  for (int L = 0; L < enc_end; ++L) {
     bool fresh = L == 0;
     if (engram_layer(L) && store) {
       engram_apply_p(L, M, set);
@@ -1451,22 +1535,101 @@ uint64_t Model::Impl::prefill_batch(int N, const int* slots, const int* lens, co
     }
     if (fresh && n > 0)
       boundary_p(n, nullptr, p.x, nullptr, nullptr, p.pm, nullptr, L, 0, p.a_pre, p.a_post, p.a_comb);
-    if (do_spec && L >= kSpecLayer0 && n > 0) {
+    if (!ced && do_spec && L >= kSpecLayer0 && n > 0) {
       for (int i = 0; i < n; i += dspark::kMaxHidden) {
         const int m = std::min(dspark::kMaxHidden, n - i);
         dspark::main_hidden(U(p.x) + (size_t)i * kHcDim, m, L - kSpecLayer0,
                             p.keys + (size_t)i * dspark::kMainK, false, st);
       }
     }
-    attention_p_batch(L, M, N, off.data(), lens, slots);
+    attention_p_batch(L, M, N, off.data(), lens, slots, pos0, any_warm, nullptr);
     ffn_p(L, M);
   }
   p.e_pos0[set] = -1;
+  if (ced) {
+    // Packed CED: layer 20 compressor over all M rows, repack last kReplay=128 rows/session, replay L=20..39.
+    constexpr int L20 = 20;
+    const LayerW& w20 = lw[L20];
+    if (n > 0) {
+      dsk::gemm_bf16_p(p.y, n, p.pl[L20].ckv, kHead, kDim, p.ckvf + (size_t)r0 * kHead, st);
+      ops::round_bf16(p.ckvf + (size_t)r0 * kHead, (size_t)n * kHead, st);
+    }
+    const comm::AgSeg cag{p.ckvf + (size_t)r0 * kHead, p.ckvf, (size_t)Q * kHead * 4};
+    comm::allgather_multi(ch, &cag, 1, st);
+    {
+      const attn::CompressorWeights cw{ratio_of(L20), nullptr, nullptr, U(w20.c_norm), U(w20.c_wk), U(w20.c_knorm)};
+      const int kslot = kv_slot(L20);
+      for (int k = 0; k < N; ++k) {
+        const KvSrc kk = kvs0[kslot].at(unit_of[slots[k]]);
+        attn::compressor_emit(p.ckvf + (size_t)off[k] * kHead, p.cscf + (size_t)off[k] * kHead, p.pos + off[k],
+                              lens[k], cw, attn::CompressorCarry{kk.carry_kv, kk.carry_sc}, rope_yarn,
+                              kk.compressed(), kk.keys(), nullptr, 0, st);
+      }
+    }
+    uint8_t* yq_stg = reinterpret_cast<uint8_t*>(p.q);
+    uint8_t* ys_stg = yq_stg + (size_t)Q_rep * kDim;
+    auto unpack_stg = [&](const uint8_t* rec, int i_dst, int cnt) {
+      const struct {
+        uint8_t* buf;
+        size_t off, row;
+      } f[7] = {{reinterpret_cast<uint8_t*>(p.mid + (size_t)i_dst * kHcDim), kCedX, (size_t)kHcDim * 2},
+                {reinterpret_cast<uint8_t*>(p.sub + (size_t)i_dst * kDim), kCedY, (size_t)kDim * 2},
+                {yq_stg + (size_t)i_dst * kDim, kCedYq, (size_t)kDim},
+                {ys_stg + (size_t)i_dst * (kDim / 32), kCedYs, (size_t)kDim / 32},
+                {reinterpret_cast<uint8_t*>(p.pm + (size_t)i_dst * kHc), kCedPre, (size_t)kHc * 4},
+                {reinterpret_cast<uint8_t*>(p.f_post + (size_t)i_dst * kHc), kCedPost, (size_t)kHc * 4},
+                {reinterpret_cast<uint8_t*>(p.f_comb + (size_t)i_dst * kHc * kHc), kCedComb, (size_t)kHc * kHc * 4}};
+      for (const auto& e : f)
+        CUDA_CHECK(cudaMemcpy2DAsync(e.buf, e.row, rec + e.off, kCedRow, e.row, cnt, cudaMemcpyDeviceToDevice, st));
+    };
+    for (int k = 0; k < N; ++k) {
+      const int g0 = off[k] + lens[k] - kReplay;
+      const int lo_g = std::max(g0, r0), hi_g = std::min(g0 + kReplay, r0 + n);
+      if (lo_g < hi_g) ced_copy(p, p.ced_rows + (size_t)(lo_g - g0) * kCedRow, lo_g - r0, hi_g - lo_g, true, st);
+      comm::allgather(ch, p.ced_rows, p.ced_gath, (size_t)kReplay * kCedRow, st);
+      const int d0 = std::max(k * kReplay, r0_rep), d1 = std::min((k + 1) * kReplay, r0_rep + n_rep);
+      for (int d = d0; d < d1;) {
+        const int j = d - k * kReplay;
+        const int src = (g0 + j) / Q;
+        int cnt = 1;
+        while (d + cnt < d1 && (g0 + j + cnt) / Q == src) ++cnt;
+        unpack_stg(p.ced_gath + ((size_t)src * kReplay + j) * kCedRow, d - r0_rep, cnt);
+        d += cnt;
+      }
+    }
+    if (n_rep > 0) {
+      CUDA_CHECK(cudaMemcpyAsync(p.x, p.mid, (size_t)n_rep * kHcDim * 2, cudaMemcpyDeviceToDevice, st));
+      CUDA_CHECK(cudaMemcpyAsync(p.y, p.sub, (size_t)n_rep * kDim * 2, cudaMemcpyDeviceToDevice, st));
+      CUDA_CHECK(cudaMemcpyAsync(p.yq + (size_t)r0_rep * kDim, yq_stg, (size_t)n_rep * kDim, cudaMemcpyDeviceToDevice, st));
+      CUDA_CHECK(cudaMemcpyAsync(p.ys + (size_t)r0_rep * (kDim / 32), ys_stg, (size_t)n_rep * (kDim / 32),
+                                 cudaMemcpyDeviceToDevice, st));
+      CUDA_CHECK(cudaMemcpyAsync(p.a_pre, p.pm, (size_t)n_rep * kHc * 4, cudaMemcpyDeviceToDevice, st));
+      CUDA_CHECK(cudaMemcpyAsync(p.a_post, p.f_post, (size_t)n_rep * kHc * 4, cudaMemcpyDeviceToDevice, st));
+      CUDA_CHECK(cudaMemcpyAsync(p.a_comb, p.f_comb, (size_t)n_rep * kHc * kHc * 4, cudaMemcpyDeviceToDevice, st));
+    }
+    p.rq = Q_rep, p.r0 = r0_rep, p.n = n_rep;
+    CUDA_CHECK(cudaMemcpyAsync(p.pos, rep_pos_h, (size_t)M_rep * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(p.seg_base, rep_seg_h, (size_t)M_rep * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(p.seg_len, rep_slen_h, (size_t)M_rep * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(p.slot_d, rep_slot_h, (size_t)M_rep * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(p.pb_win_lo_d, rep_wlo_h, (size_t)M_rep * 4, cudaMemcpyHostToDevice, st));
+    for (int L = 20; L < kLayers; ++L) {
+      if (do_spec && L >= kSpecLayer0 && n_rep > 0) {
+        for (int i = 0; i < n_rep; i += dspark::kMaxHidden) {
+          const int m = std::min(dspark::kMaxHidden, n_rep - i);
+          dspark::main_hidden(U(p.x) + (size_t)i * kHcDim, m, L - kSpecLayer0,
+                              p.keys + (size_t)i * dspark::kMainK, false, st);
+        }
+      }
+      attention_p_batch(L, M_rep, N, rep_off.data(), rep_lens.data(), slots, rep_pos0.data(), false, p.pb_win_lo_d);
+      ffn_p(L, M_rep);
+    }
+  }
   // Populate DSpark KV windows for all N sessions in chunks of <= 256 rows (0 extra VRAM)
   if (do_spec) {
     int aoff = 0, ci = 0;
-    for (int off_r = 0; off_r < Q; off_r += 64, ++ci) {
-      const int m_r = std::min(64, Q - off_r);
+    for (int off_r = 0; off_r < Q_rep; off_r += 64, ++ci) {
+      const int m_r = std::min(64, Q_rep - off_r);
       if (acc_chunk_live[ci]) {
         const comm::AgSeg seg{p.keys + (size_t)off_r * dspark::kMainK, spec->mh,
                               (size_t)m_r * dspark::kMainK * 2};
@@ -1477,7 +1640,7 @@ uint64_t Model::Impl::prefill_batch(int N, const int* slots, const int* lens, co
     }
   }
   // Gather the N final prompt rows of p.yraw into decode yraw[0..N), run single-read coded LM head + sample
-  k_gather_last_rows<<<N, 256, 0, st>>>(p.yraw, r0, n, p.pb_last_d, N, p.part + (size_t)rank * N * kDim);
+  k_gather_last_rows<<<N, 256, 0, st>>>(p.yraw, r0_rep, n_rep, p.pb_last_d, N, p.part + (size_t)rank * N * kDim);
   CUDA_CHECK(cudaGetLastError());
   const comm::AgSeg yseg{p.part + (size_t)rank * N * kDim, p.part, (size_t)N * kDim * 2};
   comm::allgather_multi(ch, &yseg, 1, st);
@@ -1490,8 +1653,8 @@ uint64_t Model::Impl::prefill_batch(int N, const int* slots, const int* lens, co
   in = ops::StepIn{};
   for (int r = 0; r < kMaxRows; ++r) {
     const int q = std::min(r, N - 1);
-    in.tokens[r] = r < N ? tokens[last_h[r]] : 0;
-    in.pos[r] = lens[q] - 1;
+    in.tokens[r] = r < N ? tokens[off[r] + lens[r] - 1] : 0;
+    in.pos[r] = (pos0 ? pos0[q] : 0) + lens[q] - 1;
     in.slot[r] = unit_of[slots[q]];
     in.sess[r] = q;
   }
@@ -1547,8 +1710,8 @@ uint64_t Model::prefill(int a, int M, const Sampling* sp, int handle, const std:
 int Model::prefill_cap() const { return d_->pf ? d_->pf->cap : d_->opt.prefill_rows; }
 
 uint64_t Model::prefill_batch(int N, const int* slots, const int* lens, const int32_t* tokens, const Sampling* sp,
-                              bool spec_accept) {
-  return d_->prefill_batch(N, slots, lens, tokens, sp, spec_accept);
+                              bool spec_accept, const int* pos0, bool ced) {
+  return d_->prefill_batch(N, slots, lens, tokens, sp, spec_accept, pos0, ced);
 }
 
 }  // namespace model

@@ -283,11 +283,15 @@ void kv_write_sets(const KvSets& sets, int max_rows, const int* count, const int
                    cudaStream_t s, const int* pos = nullptr);
 // Wave 7A-4: wide kv_write_sets for arbitrary rows >= 1 (rows with pos[r] < 0 skipped).
 void kv_write_sets_n(const KvSets& sets, int rows, const int* pos, const float2* table, bool pdl, cudaStream_t s);
-// Wave 7B-1: packed multi-session kv_write: writes quantized fp8 KV to BOTH linear buffer (slot = row)
+// Wave 7B-1 / 10C: packed multi-session kv_write: writes quantized fp8 KV to BOTH linear buffer (slot = seg_base ? seg_base[row]+pos[row] : row)
 // and each row's persistent session ring buffer (slot = pos[row] & ring.mask in unit ring.slot[row]).
 void kv_write_packed(const uint16_t* kv_pre, const uint16_t* norm_w, const int* pos, const float2* table,
                      uint8_t* lin_kv, uint8_t* lin_sc, Window ring, int rows, cudaStream_t s,
-                     const int* seg_len = nullptr);
+                     const int* seg_len = nullptr, const int* seg_base = nullptr);
+// Wave 10C: copy each warm session's historical window keys [pos0[k]-pre_cnt[k] .. pos0[k]-1] from its persistent
+// ring into packed linear buffer lin_kv/lin_sc at [lin_off[k] .. lin_off[k]+pre_cnt[k]) before kv_write_packed.
+void kv_copy_ring_prefix(Window ring, const int* lin_off, const int* pos0, const int* pre_cnt, const int* unit,
+                         int N, uint8_t* lin_kv, uint8_t* lin_sc, cudaStream_t s);
 // One selection's output: the top kmax (positions, or pool blocks) and their keys, rows `stride` apart.
 struct IndexSel {
   int kmax = 0;
