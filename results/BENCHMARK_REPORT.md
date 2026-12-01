@@ -1,27 +1,37 @@
-# 4× NVIDIA DGX Spark — Wave 9 Full Local Benchmark & IQ Report
+# 4× NVIDIA DGX Spark — Wave 10 Full Local Benchmark & IQ Report
 
-**Date:** 2026-11-30  
+**Date:** 2026-12-01  
 **Cluster:** 4× NVIDIA DGX Spark (GB10 `sm_121a`, 128 GiB unified LPDDR5X @ 273 GB/s each, 512 GiB aggregate, switchless 200G RoCEv2 ConnectX-7 ring with hardware ASIC hairpin)  
-**Engine:** Pico v2 (`dsgb10_rank` + `dsfront`), branch `spark-max`, Wave 9 commits `ee83678` (Wave 9B) & `7cf112d` (Wave 9C) (27 commits on `Picom-code/pico-dgx-ds4@922dddb1`)  
+**Engine:** Pico v2 (`dsgb10_rank` + `dsfront`), branch `spark-max`, Wave 10 commits `98d97b1` (10B), `5d71f64` (10A), `d33bb5e` (10C), `89dab0a` (10D), `f1a4526` (10E) (32 commits on `Picom-code/pico-dgx-ds4@922dddb1`)  
 **Model:** `DeepSeek-V4.1-Flash-1017` (Keys-abliterated `wo_b` layers 10–35 overlay)  
 **Raw Data:** `results/full-bench.json`, `results/kl_comparison.json`
 
 ---
 
-## Executive Summary — Wave 9 Engineering Highlights
+## Executive Summary — Wave 10 Engineering Highlights
 
-Wave 9 (`ee83678` + `7cf112d`) pushes **multi-user exact-argmax Goodput to `1,562.3 tok/s` OFF (`c=72`) & `1,289.3 tok/s` ON (`c=72`) (`1,454.4–1,472.0 tok/s` `bench_t distinct 72`, `1,655.5 tok/s` `copies 72`) with Goodput SLO PASS across ALL 16 concurrency levels (`1 → 72` streams) on BOTH Thinking OFF (`0.761 s` TTFT p95) AND Thinking ON (`0.989 s` TTFT p95 — sub-1 s p95 at 72 concurrent reasoning streams!)**, cuts **mixed-length (`121–898` tok) cold burst p99 TTFT by `6.64×` (`5,175 → 783 ms`)**, retains **72-slot exact-solo `DSGB10_COPY=1` (`484.6–509.6 tok/s` verbatim file edits, `0.22 GiB` VRAM)**, **bit-identical KL vs Wave 8 (`0.0210 nats` prefill / `0.1766 nats` matched / `1.6181` PPL)**, **`0` DSML leaks / `0` invalid JSON**, and **`194.1 tok/s` decode at `961K` context with `0.0 MiB` swap**:
+Wave 10 (`98d97b1`..`f1a4526`) pushes **multi-user exact-argmax Goodput to `1,743.9 tok/s` OFF (`c=96`, sub-1 s `972.8 ms` p95!) & `1,451.8 tok/s` ON (`c=96`, `1,235.7 ms` p95) (`1,629.0 tok/s` `bench_t distinct 96`, `1,859.9 tok/s` `copies 96`, `1,492.0` `distinct 72`) with Goodput SLO PASS across ALL 19 concurrency levels (`1 → 96` streams) on BOTH Thinking OFF and Thinking ON**, cuts **16-agent 7.1K shared-prefix warm burst p95 TTFT by `4.40×` (`3,261 → 742 ms`)** via lossless Packed CED, slashes **matched-prefix decode KL by `-40.0%` (`0.1766 → 0.1061 nats`)** while lifting **MMLU-Pro (`88.0%` paired OFF / `82.5%` 200-OFF), GSM8K (`97.5%`), HumanEval (`96.3%` — all-time high!), and JSON/Tools (`100%` / `0` DSML leaks)**, and **frees `+2.02 GiB` MORE VRAM/rank** (`456.94 GiB` peak @ `961K`, `0.0 MiB` swap across all 4 Sparks):
 
-1. **Wave 9B — 100%-Lossless Packed Multi-Session Burst Prefill up to `1024` Tokens (`ee83678`):**
-   - Extends `Model::prefill_batch` (`kCmdBatchPrefill`) from `max_len <= 128` to **`max_len <= 1024`**, lowers `DSGB10_BATCH_PREFILL_MINTOK` from `768 → 384` (accelerating `c=8..12` bursts too), and adds automatic sub-batching `[b0, b1)` when `total_tok > prefill_cap()` (`8192`).
-   - Adds per-slot compressed KV addressing (`c_cur`/`c_nxt` + `ckv.slot` in `issue_block` & `issue_block32` across all 3 prefill attention kernels), exact `k_fill_batch_topk` for `max_nc <= kIdxTopk` (`512`, covering `L=2..19` up to `1024` tokens and `L=20..39` up to `512` tokens), and exact per-row multi-session `attn::index_fused` on `L=20,24,28,32,36` for `513..1024` tokens (reusing disjoint `p.pool` scratch with `0` extra VRAM).
-   - Guards parallel ring-wrap races (`seg_len[row] - p <= kRing` in `kv_write_packed_kernel` + tail-only `acc_pos_h` chunks in `accept_wide`).
-   - **Measured wins:** 8-way mixed-length (`121–898` tok, `3,903` total) cold burst p99 TTFT **`5,175.1 → 782.7 ms` (`6.64×` faster)**, wall **`7.33 → 2.85 s` (`2.57×` faster)**, `5,067–6,471 tok/s` packed prefill (including `16 × 790`-tok = `12,627`-tok automatic sub-batched burst); `c=8` TTFT p95 **`-39%` OFF (`345.6 → 212.3 ms`) / `-44%` ON (`457.5 → 257.5 ms`)**; cold HumanEval 164 throughput **`+34.4%` (`423.9 → 569.8 tok/s`, `157/164 = 95.7%`)**; lossless 64-token parity verified across `116..953` tokens.
-2. **Wave 9C — 72-Slot Concurrency with Zero-Overhead 128-Bit `ctl` & 128-Thread Gate (`7cf112d`):**
-   - Scales `kMaxSlots = kMaxSess = kMaxEnts = kWideEnts = 72` (`--slots 72 --big-slots 1`, `1× 1M + 71× 128K = 79 <= kMaxUnits=80`) while keeping `kMaxRows = 480` (`72 × (1+5) = 432 <= 480` -> **0 extra wide CUDA graph switch bodies**, `3.81 GiB` free VRAM on rank 0 with `COPY=1` exact-solo `0.22 GiB` and `0.0 MiB` swap at `961K`).
-   - Expands rank 0's control word to **128 bits** (`SampleOut::ctl` + `ctl_hi`) packed into the existing unused half of the 16-byte `kHdr` `uint4` (`0` extra wire bytes; slots `0..63` in `ctl`, slots `64..126` in `ctl_hi`, `kCtlPauseHi = 1ull << 63` in `ctl_hi` preventing `slot 63` collision) — verified live with simultaneous 72-slot cancel (slots `64..71`) + pause tests.
-   - Upgrades `k_spec_gate_batch_all` to 4-warp 128-thread parallel reduction (`kMaxSess <= 128`, `spec_batch_test`: `25,138,178` checks, `0` failed) and calibrates lossless `DSGB10_WIDE_COST=24,2.2,70,0.24` (`+62.4 tok/s` ON @ `c=72`, `+77.8 tok/s` `copies 72`).
-3. **Wave 9A (Tested & Reverted):** MXFP4×MXFP4 wide decode MoE (`k_moe_down_p_fp4`) and `DSGB10_DRAFT_MAXB=6` were benchmarked and cleanly reverted because wide decode MoE at `R=320` is weight-bandwidth bound (slower by ~2 ms/step and dropped MMLU-Pro/GSM8K by `-2.5 pp`), and `MAXB=5` outperformed `MAXB=6`.
+1. **Wave 10B — Target Verify-Step Kernel Fusions & Wide Attention Pipeline (`98d97b1`, 100% Bit-Exact):**
+   - Fused MXFP8 output quantization epilogue directly inside `attn::sparse_attn` (eliminating standalone `act_quant` on all wide + MXFP4-`wo_a` decode layers).
+   - 1-read 160-thread `dsk::rmsnorm_1280_mxf4` fusing `q_norm(1280)` + MXFP4-perm (+ simultaneous FP8 on indexer layers).
+   - Single-read BF16 wide compressor GEMM (`dsk::gemm_bf16_rows_p`, replacing 24× 16-row GEMV weight re-reads).
+   - Dynamic GPU short-context fast-path in `index_dense_kernel` + 2-strip overlapped wide attention `wo_b` bulk AR+HC (`DSGB10_WIDE_ATTN_PIPE=2`, `+40 tok/s` @ `c=72`).
+2. **Wave 10A — Lossless Multi-User Drafter Acceleration (`5d71f64`, 100% Output-Lossless):**
+   - Hybrid `draft_batch_head` routing `R <= 16` (`c=1..3`) to 88 MB MXFP4 `w_.head4` (`gemv_fp4w_f32`) and `R > 16` to 3-stage `cp.async` `gemm_fp8w_f32_p` on `w_.head8` (plus 2D-tiled `k_gemm_fp4w_head` fallback).
+   - `DSGB10_DRAFT_FP4=47` (quantizing `wq_b/wo_a/wo_b` in batch draft passes while bit `32` preserves FP8 dense in solo `c=1` drafting) + adaptive `dsp_sp = R >= 48 ? 1 : ...`.
+   - **Eliminates the `c=2 < c=1` dip:** `c=2` OFF `234.9 → 240.3` std (`263.1` `bt`), `c=4` OFF `317.1 → 333.8` (`+16.7`), `c=4` ON `272.6 → 294.2` (`+21.6`), `c=8` OFF `508.7 → 530.1` (`+21.4`).
+3. **Wave 10C — 100%-Lossless Packed Warm-Prefix & Packed CED Burst Prefill (`d33bb5e`, `DSGB10_BATCH_PREFILL_WARM=1`):**
+   - Exact 40-layer warm packed prefill (`kv_copy_ring_prefix`, `kv_write_packed` w/ `seg_base`, `lin_cap = M + kMaxSess*127`, `index_fused` using `p.keys` up to `16,384` ctx, `prefill_engram_batch` from `hist_of(unit)`).
+   - **Packed CED (`kFlagPrefillCed = 128`):** runs encoder `L=0..19` + `L=20` compressor on all `M` packed rows, repacks the last `kReplay=128` rows/session via `p.ced_rows`/`p.ced_gath`, and replays `L=20..39` on `N*128` rows with per-row `seg_lo` window lower bound, plus automatic pre-pass `unspill` + `persist_slot` for shared bases.
+   - **Measured wins:** 16-agent 7.1K shared-system-prompt burst (`5,872` new tokens, Packed CED): **TTFT p50 `1,827.5 → 735.3 ms` (`2.49×`), TTFT p95 `3,260.8 → 741.7 ms` (`4.40×`), wall `4,530.6 → 1,863.5 ms` (`2.43×`)**, `8.1–11.3K tok/s`, **`16/16` exact factual recall & `16/16` exact string match**; post-suite 9.3K shared-prefix 16-agent burst: **`790.0 ms` p50 / `796.0 ms` p95 TTFT**, `1.20 s` wall, **`16/16` recall**.
+4. **Wave 10D — 96-Slot Concurrency with `+2.02 GiB` MORE Free VRAM/Rank (`89dab0a`, 100% Lossless):**
+   - Scales `kMaxSlots = kMaxSess = kMaxEnts = kWideEnts = 96`, `kUnitMul = 16` (`1× 1M + 95× 64K = 111 <= kMaxUnits=112`), `kMaxRows = 576` (`DSGB10_WIDE=576`, `kNumWideBuckets=28` up to `576`), and chunks `markov_wide_kernel` by `kMarkovChunk = 72` (`41.5 KB < 48 KB` static smem).
+   - **`spec_batch_test`:** `32,243,468` checks over 20,000 iterations, **`0` failed**.
+   - **VRAM & memory:** `5.42 GiB` free VRAM on rank 0 (`+2.02 GiB` vs Wave 9's `3.40–3.81 GiB`), **`456.94 GiB` peak cluster RAM @ `961K`** (`-5.44 GiB` vs Wave 9!), **`0.0 MiB` swap** across all 4 Sparks.
+5. **Wave 10E — Solo `c=1` Bandwidth Roofline Polish (`f1a4526`, 0-Bit Diff & `-40%` Matched Decode KL):**
+   - Two 0-bit-diff fused RMSNorm+GEMV kernels eliminating **74 kernel launches + 74 DRAM round-trips per decode step** (`c=1..3`, `R <= 8`): `dsk::gemv_fp8w_f32_norm` (`ffn_norm + gate_8`, CTA 0 writes `yq/ys`) and `dsk::gemv_mxf4_norm` (`q_norm + wqb_4`, CTA 0 writes `oq/os` on indexer layers). Verified `0`-bit diff across `M=1..16`.
+   - Matching the lossless baseline's 256-thread `cgate` RMSNorm summation order simultaneously slashes matched-prefix decode KL by **`-40.0%` (`0.1766 → 0.1061 nats`)**, improves PPL (`1.6181 → 1.5636`), and lifts exact greedy prefix match **`+50.6%` (`7.9 → 11.9 tok`)**!
 
 ---
 
@@ -29,12 +39,12 @@ Wave 9 (`ee83678` + `7cf112d`) pushes **multi-user exact-argmax Goodput to `1,56
 
 | Field | Value |
 |---|---|
-| **Inference Engine & Version** | Pico v2 (`dsgb10_rank` + `dsfront`), `spark-max` Wave 9 commit `7cf112d` |
+| **Inference Engine & Version** | Pico v2 (`dsgb10_rank` + `dsfront`), `spark-max` Wave 10 commit `f1a4526` (32 commits on `Picom-code/pico-dgx-ds4@922dddb1`) |
 | **Hardware & Interconnect** | 4× NVIDIA DGX Spark (GB10 `sm_121a`, 128 GiB unified LPDDR5X each, 512 GiB aggregate), 200G ConnectX-7 switchless ring with hardware ASIC hairpin (`DSGB10_RING_DIRECT=3`, `DSGB10_RING_RSBAL=1`) |
-| **Model & Weight Quantization** | `DeepSeek-V4.1-Flash-1017` (Keys `wo_b` L10–35 overlay): **FP8 E4M3** (32×32 `ue8m0`) prefill dense + startup 488T **MXFP4** `wo_b` prefill (`L=2..19`); startup GPU MSE-optimal **MXFP4 L3** decode dense across `1..16` rows (`L=2..38`; `L=0,1,39` exact FP8) + **MXFP4** wide decode (`WIDE_FP4=7`) + **FP8-L1** decode/wide router gate (`L=2..38`); **MXFP4 E2M1** routed MoE; **BF16** embed/LM head (single-read tiled BF16X GEMM `M=32..576`); **MXFP4** drafter head, shared experts & wide `wo_a/wo_b` (`DSGB10_DRAFT_FP4=1`, 100% output-lossless) + **FP8** Markov head |
+| **Model & Weight Quantization** | `DeepSeek-V4.1-Flash-1017` (Keys `wo_b` L10–35 overlay): **FP8 E4M3** (32×32 `ue8m0`) prefill dense + startup 488T **MXFP4** `wo_b` prefill (`L=2..19`); startup GPU MSE-optimal **MXFP4 L3** decode dense across `1..16` rows (`L=2..38`; `L=0,1,39` exact FP8) w/ fused `q_norm+wqb_4` + **MXFP4** wide decode (`WIDE_FP4=7`) + **FP8-L1** decode/wide router gate (`L=2..38`) w/ fused `ffn_norm+gate_8`; **MXFP4 E2M1** routed MoE; **BF16** embed/LM head (single-read tiled BF16X GEMM `M=32..576`); **MXFP4** drafter head (`R<=16`), shared experts & batch `wq_b/wo_a/wo_b` (`DSGB10_DRAFT_FP4=47`, 100% output-lossless) + **FP8** Markov head |
 | **KV Cache Quantization** | **FP8 E4M3** sliding-window ring (128 slots/layer) + **MXFP4** compressed KV cache + **FP4** indexer keys |
-| **Attention & Prefill Flags** | `DSGB10_PF_DP=1`, `DSGB10_PF_SH=1`, `DSGB10_PF_ATTN32=3`, `DSGB10_PF_WOA_FP8=1`, `DSGB10_PF_DENSE_FP4=4`, `DSGB10_PF_MOE_FP4=1`, `DSGB10_PF_MHC_PARTS=1`, `DSGB10_PF_MOE_AT=10`, `DSGB10_PF_MOE_AT_BF16=1`, `DSGB10_PF_MOE_BF16RS=1`, `DSGB10_PF_RSB=16,8,8`, `DSGB10_BATCH_PREFILL=1024,4`, `DSGB10_BATCH_PREFILL_WAIT_MS=6,5,35`, `DSGB10_BATCH_PREFILL_PACKED=1` |
-| **Decode, Spec & Concurrency Flags** | `--max-ctx 1048576 --slots 72 --big-slots 1`, `DSGB10_WIDE=480`, `DSGB10_HEAD_GEMM=1`, `DSGB10_WIDE_PIPE=2`, `DSGB10_WIDE_PIPE_BLOCKS=12`, `DSGB10_WIDE_FP4=7`, `DSGB10_WIDE_THRESH=0.12`, `DSGB10_WIDE_COST=24,2.2,70,0.24`, `DSGB10_WIDE_ATTN_SPLITS=1`, `DSGB10_WIDE_BF16RS=1`, `DSGB10_HEADG=2`, `DSGB10_DSML_EXACT=1`, `DSGB10_COPY=1`, `DSGB10_COPY_ROWS=64`, `DSGB10_COPY_SHARED=0`, `DSGB10_COPY_ENTER=32`, `DSGB10_COPY_SW=1`, `DSGB10_COPY_DELTA=1`, `DSGB10_EXACT_SOLO=136`, `DSGB10_NORM_EXACT=1`, `DSGB10_WIDE_EXACT=95`, `DSGB10_WIDE_EXACT_MT=2`, `DSGB10_L2PF=d:d0=30,da=25,db=35,dh=25/c2:...w1=60,w2=30,w3=15,w3i=30,w4=35`, `DSGB10_DEC_FP4=15`, `DSGB10_DEC_FP4_SKIP=2`, `DSGB10_DEC_GATE=1`, `DSGB10_DRAFT_FP4=1`, 3-block DSpark (`dspark-ablit`), `cfmlp_wave3.bin`, `DSGB10_CERT=1`, `DSGB10_DRAFT_MAX=7`, `DSGB10_DRAFT_DYN=3`, `DSGB10_RELAX_P=0.005` (`c=1` only; `RELAX_BATCH=0`), `DSGB10_RELAX_THRESH=0.05`, `DSGB10_RELAX_MAXT=0.25`, `DSGB10_RELAX_TGAP=1.8`, `DSGB10_RELAX_NOREP=2048`, `DSGB10_MOE_PRUNE=0.14,4,1.0,1,0`, `DSGB10_OEA=1,24,9`, `DSGB10_MOE_PRUNE_WIDE=0.0,2,1` |
+| **Attention & Prefill Flags** | `DSGB10_PF_DP=1`, `DSGB10_PF_SH=1`, `DSGB10_PF_ATTN32=3`, `DSGB10_PF_WOA_FP8=1`, `DSGB10_PF_DENSE_FP4=4`, `DSGB10_PF_MOE_FP4=1`, `DSGB10_PF_MHC_PARTS=1`, `DSGB10_PF_MOE_AT=10`, `DSGB10_PF_MOE_AT_BF16=1`, `DSGB10_PF_MOE_BF16RS=1`, `DSGB10_PF_RSB=16,8,8`, `DSGB10_BATCH_PREFILL=1024,4`, `DSGB10_BATCH_PREFILL_WAIT_MS=6,5,35`, `DSGB10_BATCH_PREFILL_PACKED=1`, `DSGB10_BATCH_PREFILL_WARM=1` (Packed CED) |
+| **Decode, Spec & Concurrency Flags** | `--max-ctx 1048576 --slots 96 --big-slots 1`, `DSGB10_WIDE=576`, `DSGB10_HEAD_GEMM=1`, `DSGB10_WIDE_PIPE=2`, `DSGB10_WIDE_ATTN_PIPE=2`, `DSGB10_WIDE_PIPE_BLOCKS=12`, `DSGB10_WIDE_FP4=7`, `DSGB10_WIDE_THRESH=0.12`, `DSGB10_WIDE_COST=24,2.2,70,0.24`, `DSGB10_WIDE_ATTN_SPLITS=1`, `DSGB10_WIDE_BF16RS=1`, `DSGB10_HEADG=2`, `DSGB10_DSML_EXACT=1`, `DSGB10_COPY=1`, `DSGB10_COPY_ROWS=64`, `DSGB10_COPY_SHARED=0`, `DSGB10_COPY_ENTER=32`, `DSGB10_COPY_SW=1`, `DSGB10_COPY_DELTA=1`, `DSGB10_EXACT_SOLO=136`, `DSGB10_NORM_EXACT=1`, `DSGB10_WIDE_EXACT=95`, `DSGB10_WIDE_EXACT_MT=2`, `DSGB10_L2PF=d:d0=30,da=25,db=35,dh=25/c2:...w1=60,w2=30,w3=15,w3i=30,w4=35`, `DSGB10_DEC_FP4=15`, `DSGB10_DEC_FP4_SKIP=2`, `DSGB10_DEC_GATE=1`, `DSGB10_DRAFT_FP4=47`, 3-block DSpark (`dspark-ablit`), `cfmlp_wave3.bin`, `DSGB10_CERT=1`, `DSGB10_DRAFT_MAX=7`, `DSGB10_DRAFT_DYN=3`, `DSGB10_RELAX_P=0.005` (`c=1` only; `RELAX_BATCH=0`), `DSGB10_RELAX_THRESH=0.05`, `DSGB10_RELAX_MAXT=0.25`, `DSGB10_RELAX_TGAP=1.8`, `DSGB10_RELAX_NOREP=2048`, `DSGB10_MOE_PRUNE=0.14,4,1.0,1,0`, `DSGB10_OEA=1,24,9`, `DSGB10_MOE_PRUNE_WIDE=0.0,2,1` |
 | **Sampling / Prefix Cache** | `temperature=0.0`, `top_p=1.0`, `top_k=0` · **ON** (`DSGB10_REUSE_EXACT=1`, `12.00 GiB`/rank RAM + `32.0 GiB`/rank NVMe spill; `96%–99.96%` hit rate) |
 
 ---
@@ -45,57 +55,63 @@ Wave 9 (`ee83678` + `7cf112d`) pushes **multi-user exact-argmax Goodput to `1,56
 
 | Streams | Per-Stream Mean (Min) tok/s | Aggregate tok/s | Req/s | TTFT p50 / p95 / p99 (ms) | Event ITL p50 / p95 (ms) | Cluster RAM (GiB) | Goodput SLO (`TTFT<2s` & `>15 tok/s`) |
 |---:|---:|---:|---:|---|---|---:|:---:|
-| 1 | 259.4 (259.4) | 239.3 | 0.467 | 152.2 / 152.2 / 152.2 | 3.31 / 5.99 | 458.3 | **PASS** |
-| 2 | 127.3 (121.8) | 234.9 | 0.459 | 216.8 / 280.1 / 285.8 | 5.94 / 20.91 | 458.1 | **PASS** |
-| 4 | 86.1 (83.1) | 317.1 | 0.619 | 292.3 / 292.8 / 292.9 | 9.36 / 31.87 | 457.9 | **PASS** |
-| 8 | 68.3 (65.3) | 508.7 *(513.0 `bench_t`)* | 0.994 | 211.0 / 212.3 / 212.5 | 10.47 / 31.12 | 457.7 | **PASS** |
-| 12 | 58.7 (55.7) | 651.5 | 1.273 | 241.9 / 244.2 / 244.7 | 11.88 / 35.77 | 457.6 | **PASS** |
-| 16 | 54.1 (51.2) | 797.1 *(713.3 `bench_t`)* | 1.557 | 272.4 / 275.3 / 275.4 | 13.57 / 39.35 | 457.5 | **PASS** |
-| 20 | 48.5 (45.4) | 882.8 | 1.724 | 331.4 / 334.3 / 334.4 | 15.13 / 44.52 | 457.5 | **PASS** |
-| 24 | 44.5 (41.4) | 962.0 | 1.879 | 413.8 / 417.9 / 418.2 | 16.23 / 47.63 | 457.5 | **PASS** |
-| 32 | 37.4 (35.1) | **1,086.6** *(1,037.1 `bench_t`)* | 2.122 | 484.7 / 490.2 / 491.5 | 18.87 / 55.61 | 457.5 | **PASS** |
-| 40 | 34.5 (32.4) | **1,251.2** | 2.444 | 582.4 / 589.5 / 590.1 | 20.91 / 60.12 | 457.6 | **PASS** |
-| 48 | 30.7 (28.6) | **1,329.1** *(1,260.8 `bench_t`)* | 2.596 | 591.6 / 601.3 / 601.8 | 23.28 / 66.47 | 457.6 | **PASS** |
-| 56 | 27.5 (25.7) | **1,393.8** *(1,327.9 `bench_t`)* | 2.722 | 636.5 / 648.7 / 649.6 | 25.86 / 75.73 | 457.6 | **PASS** |
-| 60 | 26.4 (24.6) | **1,429.5** *(1,390.4 `bench_t`)* | 2.792 | 663.9 / 679.0 / 679.1 | 27.00 / 77.46 | 457.6 | **PASS** |
-| 64 | 25.9 (24.0) | **1,487.1** *(1,401.8 `bench_t`)* | 2.904 | 706.6 / 718.1 / 718.9 | 27.59 / 79.46 | 457.6 | **PASS** |
-| 68 | 24.8 (22.9) | **1,509.1** *(1,403.5–1,428.3 `bench_t`)* | 2.947 | 727.0 / 739.4 / 740.9 | 28.50 / 83.11 | 457.6 | **PASS** |
-| **72** | **23.9 (22.4)** | **1,562.3** *(1,454.4–1,472.0 `bench_t` / **1,655.5** copies)* | **3.051** | **745.2 / 760.5 / 762.8** | **30.25 / 84.94** | **457.6** | **PASS (MAX GOODPUT)** |
+| 1 | 249.3 (249.3) | 231.5 | 0.452 | 147.2 / 147.2 / 147.2 | 3.35 / 6.39 | 451.6 | **PASS** |
+| 2 | 130.7 (124.8) | 240.3 *(263.1 `bt`)* | 0.469 | 216.4 / 278.5 / 284.0 | 5.56 / 20.06 | 451.6 | **PASS** |
+| 4 | 90.8 (87.5) | 333.8 *(353.4 `bt`)* | 0.652 | 277.0 / 277.4 / 277.4 | 8.95 / 29.29 | 451.5 | **PASS** |
+| 8 | 70.9 (68.2) | 530.1 *(501.7 `bt`)* | 1.035 | 212.9 / 215.0 / 215.1 | 10.43 / 30.24 | 451.5 | **PASS** |
+| 12 | 59.8 (57.6) | 672.4 | 1.313 | 243.2 / 245.1 / 245.4 | 12.03 / 35.80 | 451.5 | **PASS** |
+| 16 | 51.7 (48.4) | 752.8 *(661.0 `bt`)* | 1.470 | 304.4 / 307.1 / 307.3 | 13.50 / 40.09 | 451.5 | **PASS** |
+| 20 | 49.9 (47.1) | 915.3 | 1.788 | 321.3 / 325.8 / 325.8 | 14.90 / 43.17 | 451.5 | **PASS** |
+| 24 | 45.3 (43.0) | 999.7 | 1.952 | 375.1 / 380.7 / 381.9 | 15.96 / 46.57 | 451.6 | **PASS** |
+| 32 | 37.7 (35.6) | **1,103.3** *(991.3 `bt`)* | 2.155 | 491.0 / 496.5 / 496.9 | 18.71 / 55.53 | 451.6 | **PASS** |
+| 40 | 34.5 (32.4) | **1,247.7** | 2.437 | 591.4 / 598.9 / 599.8 | 20.45 / 60.15 | 451.6 | **PASS** |
+| 48 | 31.0 (28.9) | **1,344.5** *(1,238.2 `bt`)* | 2.626 | 573.6 / 583.9 / 584.8 | 22.82 / 65.70 | 451.6 | **PASS** |
+| 56 | 28.1 (26.0) | **1,409.5** *(1,302.0 `bt`)* | 2.753 | 633.1 / 645.4 / 646.8 | 26.03 / 71.90 | 451.6 | **PASS** |
+| 60 | 27.4 (25.4) | **1,477.5** *(1,323.7 `bt` / 1,544.8 copies)* | 2.886 | 660.1 / 672.4 / 673.9 | 25.86 / 75.89 | 451.6 | **PASS** |
+| 64 | 26.4 (24.8) | **1,535.2** *(1,407.3 `bt`)* | 2.998 | 690.9 / 703.3 / 704.8 | 27.27 / 76.63 | 451.6 | **PASS** |
+| 68 | 24.9 (22.9) | **1,509.3** *(1,422.5 `bt`)* | 2.948 | 737.1 / 751.6 / 753.1 | 29.52 / 81.62 | 451.6 | **PASS** |
+| 72 | 24.3 (22.8) | **1,583.2** *(1,492.0 `bt` / 1,667.3 copies)* | 3.092 | 799.5 / 815.0 / 816.1 | 30.22 / 83.11 | 451.6 | **PASS** |
+| 80 | 23.0 (20.9) | **1,616.9** *(1,519.2 `bt`)* | 3.158 | 794.5 / 810.9 / 813.2 | 31.59 / 88.89 | 451.7 | **PASS** |
+| 88 | 21.1 (19.7) | **1,674.9** *(1,568.4 `bt`)* | 3.271 | 935.2 / 952.3 / 953.9 | 35.07 / 117.58 | 451.7 | **PASS** |
+| **96** | **20.3 (18.8)** | **1,743.9** *(1,629.0 `bt` / **1,859.9** copies)* | **3.406** | **956.9 / 972.8 / 975.9** | **36.54 / 100.34** | **451.7** | **PASS (MAX GOODPUT)** |
 
 ### 2B. Concurrency Sweep — Thinking ON (`max_tokens=768`, `t=0.0`, Exact Batch Argmax)
 
 | Streams | Per-Stream Mean (Min) tok/s | Aggregate tok/s | Req/s | TTFT p50 / p95 / p99 (ms) | Event ITL p50 / p95 (ms) | Cluster RAM (GiB) | Goodput SLO (`TTFT<2s` & `>15 tok/s`) |
 |---:|---:|---:|---:|---|---|---:|:---:|
-| 1 | 202.0 (202.0) | 192.5 | 0.251 | 176.4 / 176.4 / 176.4 | 4.08 / 11.24 | 457.6 | **PASS** |
-| 2 | 112.0 (110.2) | 210.1 | 0.274 | 255.1 / 329.2 / 335.8 | 7.06 / 22.75 | 457.6 | **PASS** |
-| 4 | 72.7 (70.6) | 272.6 | 0.355 | 390.7 / 391.3 / 391.3 | 11.39 / 35.70 | 457.7 | **PASS** |
-| 8 | 53.5 (51.6) | 406.2 | 0.529 | 256.4 / 257.5 / 257.5 | 14.26 / 53.91 | 457.7 | **PASS** |
-| 12 | 45.1 (43.2) | 509.6 | 0.664 | 298.7 / 301.3 / 301.4 | 16.74 / 61.28 | 457.7 | **PASS** |
-| 16 | 41.1 (39.9) | 626.8 | 0.816 | 364.7 / 367.9 / 368.0 | 18.45 / 68.45 | 457.8 | **PASS** |
-| 20 | 38.2 (36.8) | 721.3 | 0.939 | 445.5 / 449.2 / 449.8 | 19.73 / 74.72 | 457.8 | **PASS** |
-| 24 | 34.6 (33.2) | 781.9 | 1.018 | 484.0 / 488.5 / 489.2 | 22.02 / 80.54 | 457.8 | **PASS** |
-| 32 | 29.9 (28.4) | 893.1 | 1.163 | 532.9 / 539.5 / 540.6 | 25.33 / 93.67 | 457.9 | **PASS** |
-| 40 | 26.8 (25.7) | **1,005.8** | 1.310 | 633.1 / 642.2 / 642.9 | 29.81 / 102.18 | 457.9 | **PASS** |
-| 48 | 24.3 (23.4) | **1,096.7** | 1.428 | 732.5 / 742.0 / 743.2 | 35.49 / 112.12 | 458.0 | **PASS** |
-| 56 | 22.2 (21.1) | **1,157.8** | 1.508 | 798.4 / 809.7 / 811.4 | 39.06 / 121.09 | 458.0 | **PASS** |
-| 60 | 21.2 (20.2) | **1,184.5** | 1.542 | 839.6 / 850.4 / 851.2 | 40.29 / 123.03 | 458.1 | **PASS** |
-| 64 | 20.8 (19.8) | **1,233.5** | 1.611 | 868.2 / 882.3 / 884.8 | 41.20 / 128.64 | 458.2 | **PASS** |
-| 68 | 19.6 (18.8) | **1,251.5** | 1.630 | 948.8 / 961.2 / 962.4 | 43.66 / 133.19 | 458.2 | **PASS** |
-| **72** | **19.2 (18.3)** | **1,289.3** | **1.679** | **975.2 / 989.2 / 991.3** | **44.36 / 134.51** | **458.2** | **PASS (MAX GOODPUT)** |
+| 1 | 210.9 (210.9) | 200.7 | 0.261 | 174.9 / 174.9 / 174.9 | 3.99 / 8.50 | 451.7 | **PASS** |
+| 2 | 106.8 (103.9) | 202.7 | 0.264 | 260.6 / 334.4 / 341.0 | 7.49 / 22.39 | 451.7 | **PASS** |
+| 4 | 82.5 (76.4) | 294.2 | 0.383 | 384.8 / 385.7 / 385.9 | 9.52 / 33.85 | 451.7 | **PASS** |
+| 8 | 53.2 (51.5) | 405.3 | 0.528 | 259.1 / 261.6 / 261.8 | 14.15 / 52.53 | 451.7 | **PASS** |
+| 12 | 46.4 (44.5) | 525.1 | 0.684 | 298.9 / 300.8 / 300.9 | 16.66 / 60.29 | 451.8 | **PASS** |
+| 16 | 40.9 (39.5) | 620.1 | 0.807 | 363.2 / 365.4 / 365.7 | 18.55 / 68.87 | 451.8 | **PASS** |
+| 20 | 37.6 (35.9) | 703.6 | 0.916 | 422.4 / 426.5 / 427.1 | 20.06 / 75.29 | 451.8 | **PASS** |
+| 24 | 35.0 (33.4) | 784.8 | 1.022 | 523.5 / 528.9 / 529.8 | 21.47 / 81.03 | 451.9 | **PASS** |
+| 32 | 30.1 (28.6) | 898.7 | 1.170 | 546.8 / 552.7 / 554.2 | 25.87 / 91.81 | 451.9 | **PASS** |
+| 40 | 27.1 (26.0) | **1,018.9** | 1.327 | 641.6 / 651.0 / 651.9 | 31.96 / 100.72 | 452.0 | **PASS** |
+| 48 | 24.3 (23.2) | **1,084.5** | 1.419 | 747.0 / 756.8 / 757.5 | 35.42 / 109.63 | 452.0 | **PASS** |
+| 56 | 22.4 (21.5) | **1,177.8** | 1.534 | 782.7 / 794.3 / 796.0 | 38.32 / 118.80 | 452.1 | **PASS** |
+| 60 | 21.5 (20.6) | **1,206.9** | 1.571 | 863.8 / 877.1 / 878.2 | 39.67 / 121.19 | 452.1 | **PASS** |
+| 64 | 21.1 (20.1) | **1,251.3** | 1.629 | 1,045.7 / 1,060.4 / 1,061.3 | 40.60 / 125.17 | 452.1 | **PASS** |
+| 68 | 20.3 (19.3) | **1,282.0** | 1.669 | 924.2 / 938.6 / 940.4 | 41.85 / 129.07 | 452.2 | **PASS** |
+| 72 | 19.7 (18.8) | **1,325.0** | 1.725 | 969.4 / 983.0 / 984.7 | 42.80 / 130.83 | 452.2 | **PASS** |
+| 80 | 18.2 (17.3) | **1,354.6** | 1.764 | 1,075.8 / 1,092.4 / 1,094.6 | 46.28 / 139.89 | 452.2 | **PASS** |
+| 88 | 17.1 (16.4) | **1,406.9** | 1.832 | 1,242.3 / 1,261.9 / 1,263.3 | 48.33 / 144.09 | 452.3 | **PASS** |
+| **96** | **16.1 (15.5)** | **1,451.8** | **1.890** | **1,219.2 / 1,235.7 / 1,237.5** | **52.00 / 156.39** | **452.4** | **PASS (MAX GOODPUT)** |
 
 ### 2C. Context Depth Sweep — Cold Prefill, Prefix-Cached Prefill & Decode (`0K → ~1M`)
 
 | Context Depth | Exact Prompt Tokens | Cold Prefill (tok/s) | Cold TTFT (s) | Cache Hit | Cached TTFT (s) | Cached Eff. Prefill (tok/s) | Decode at Depth (tok/s) | Cluster RAM (GiB) |
 |---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| 0K (OFF) | 37 | 290.4 | 0.127 | — | — | — | **198.5** | 458.20 |
-| 16K (OFF) | 13,794 | 13,920.4 | 0.991 | 96.5% | **0.204** | 67,522 | **196.6** *(216.5 cached)* | 458.27 |
-| 32K (OFF) | 27,655 | 15,205.1 | 1.819 | 96.3% | **0.252** | 109,634 | **194.4** *(215.9 cached)* | 458.34 |
-| 64K (OFF / ON) | 55,477 / 55,502 | **15,406.5 / 16,306.3** | 3.601 / 3.404 | 99.7% | **0.190 / 0.194** | 291,596 | **209.0 / 200.7** | 458.47 |
-| 128K (OFF) | 110,800 | **15,401.4** | 7.194 | 99.8% | **0.199** | 555,889 | **209.6** | 458.63 |
-| 256K (OFF) | 221,580 | **15,385.2** | 14.402 | 99.8% | **0.218** | 1,013,965 | **195.1** *(210.3 cached)* | 458.90 |
-| 512K (OFF) | 443,622 | **15,695.8** | 28.264 | 99.95% | **0.225** | 1,970,757 | **205.2** | 459.26 |
-| 813K (OFF) | 812,771 | **14,837.2** | 54.779 | 99.91% | **0.296** | 2,743,542 | **191.9** | 459.76 |
-| **~1M (OFF)** | **960,944** | **14,538.2** | **66.098** | **99.96%** | **0.277** | **3,465,640** | **194.1** *(193.3 cached)* | **462.38** |
+| 0K (OFF) | 37 | 292.4 | 0.127 | — | — | — | 192.8 | 452.32 |
+| 16K (OFF) | 13,794 | 12,737.1 | 1.083 | 96.5% | **0.215** | 64,032 | **241.5** *(197.9 cached)* | 452.38 |
+| 32K (OFF) | 27,655 | 15,044.2 | 1.838 | 96.3% | **0.252** | 109,865 | 193.9 *(211.3 cached)* | 452.47 |
+| 64K (OFF / ON) | 55,477 / 55,502 | **15,271.0 / 16,325.8** | 3.633 / 3.400 | 99.7% | **0.192 / 0.197** | 288,929 | **234.0 / 193.5** | 452.59 |
+| 128K (OFF) | 110,800 | **16,197.5** | 6.841 | 99.8% | **0.197** | 563,716 | **206.1** | 452.73 |
+| 256K (OFF) | 221,580 | **16,142.6** | 13.726 | 99.8% | **0.222** | 996,136 | **220.1** | 452.99 |
+| 512K (OFF) | 443,622 | **15,780.5** | 28.112 | 99.95% | **0.225** | 1,976,200 | **223.7** | 453.35 |
+| 813K (OFF) | 812,771 | **14,893.5** | 54.572 | 99.91% | **0.293** | 2,774,025 | **211.5** | 453.89 |
+| **~1M (OFF)** | **960,944** | **14,551.7** | **66.037** | **99.96%** | **0.277** | **3,467,744** | **196.8** *(201.4 cached)* | **456.94** |
 
 ---
 
@@ -103,26 +119,26 @@ Wave 9 (`ee83678` + `7cf112d`) pushes **multi-user exact-argmax Goodput to `1,56
 
 | Metric | Thinking OFF | Thinking ON | Delta / Overhead |
 |---|---:|---:|---:|
-| **Solo Avg TTFT** (start of stream / `<think>`) | 118.7 ms | 131.8 ms | +13.1 ms |
-| **Solo Avg Time to First *Answer* Token (TTFAT)** | **118.7 ms** | **941.4 ms** | +0.82 s |
-| **Solo Avg Thinking / Answer Tokens** | `0.0` / `571.2` | `878.8` / `81.0` | +878.8 think tok |
-| **Solo Avg Wall-Clock Time** | 2.632 s | 5.438 s | **2.07×** |
-| **Paired MMLU-Pro 100 Accuracy** | **87.0%** (`87/100`, `2` cut) | **83.0%** (`83/100`, `14` cut) | `-4.0 pp` (`p=0.289`) |
+| **Solo Avg TTFT** (start of stream / `<think>`) | 119.4 ms | 155.8 ms | +36.4 ms |
+| **Solo Avg Time to First *Answer* Token (TTFAT)** | **119.4 ms** | **3.770 s** | +3.65 s |
+| **Solo Avg Thinking / Answer Tokens** | `0.0` / `540.2` | `668.6` / `211.0` | +668.6 think tok |
+| **Solo Avg Wall-Clock Time** | 2.559 s | 4.824 s | **1.89×** |
+| **Paired MMLU-Pro 100 Accuracy** | **88.0%** (`88/100`, `1` cut) | **84.0%** (`84/100`, `12` cut) | `-4.0 pp` (`p=0.289`) |
 
 ---
 
 ## 4. Hardware & Memory Limits
 
-- **Steady-state per-rank allocation (`--slots 72 --big-slots 1`, `79/80` units, `DSGB10_WIDE=480`, `DSGB10_HEAD_GEMM=1`, `DSGB10_WIDE_PIPE=2`, `DSGB10_COPY=1` exact-solo `0.22 GiB`):**
+- **Steady-state per-rank allocation (`--slots 96 --big-slots 1`, `kUnitMul=16`, `111/112` units, `DSGB10_WIDE=576`, `DSGB10_HEAD_GEMM=1`, `DSGB10_WIDE_PIPE=2`, `DSGB10_WIDE_ATTN_PIPE=2`, `DSGB10_COPY=1` exact-solo `0.22 GiB`):**
   - Model weights + DSpark drafter + expert scale codes + coded head + MXFP4 L3 dense + FP8 router gate: `~74.1 GiB`/rank
-  - KV pools (`79` units = `1× 1M + 71× 128K`, `+1.44 GiB` vs 60 slots) + Prefill buffers (`6.69 GiB`/rank)
-  - CUDA graphs (1M step `0.54 GiB` + 72-entry / 480-row wide batch `1.62 GiB` + 1-entry exact-solo copy graph `0.22 GiB`): **`2.38 GiB`/rank** (0 extra wide bodies vs 60 slots)
+  - KV pools (`111` units = `1× 1M + 95× 64K`, **`-2.18 GiB`/rank LESS KV memory than Wave 9's 72 slots!**) + Prefill buffers (`6.69 GiB`/rank)
+  - CUDA graphs (1M step `0.54 GiB` + 96-entry / 576-row wide batch `1.80 GiB` + 1-entry exact-solo copy graph `0.22 GiB`): **`2.56 GiB`/rank**
   - RAM session store: full **`12.00 GiB`/rank (`48 GiB` cluster)** + `32.0 GiB`/rank NVMe spill tier
-  - Idle headroom after all allocations: **`~3.81 GiB` free device / `~5.87 GiB` available host on rank 0** (`~7 GiB` ranks 1–3, `0 MiB` swap).
+  - Idle headroom after all allocations: **`5.42 GiB` free device VRAM on rank 0 (`+2.02 GiB` MORE free VRAM than Wave 9!)**, `7–9 GiB` available host RAM per Spark, **`0 MiB` swap**.
 - **Peak cluster memory across the full suite:**
-  - Concurrency `1 → 72` (OFF & ON): `457.5 – 458.3 GiB / 512 GiB` (`0.0 MiB` swap)
-  - Context `0K → 813K`: `458.2 – 459.9 GiB / 512 GiB` (`0.0 MiB` swap)
-  - Context **~1M (`960,944` tok)**: **`462.38 GiB / 512 GiB`** (`0.0 MiB` swap across all 4 Sparks, `5.5–7.0 GiB` RAM available per node = `24.8 GiB` cluster headroom, **ZERO OOM / ZERO layer or KV spill**).
+  - Concurrency `1 → 96` (OFF & ON): `451.5 – 452.4 GiB / 512 GiB` (**`-6.0 GiB`** vs Wave 9, `0.0 MiB` swap)
+  - Context `0K → 813K`: `452.3 – 453.9 GiB / 512 GiB` (`0.0 MiB` swap)
+  - Context **~1M (`960,944` tok)**: **`456.94 GiB / 512 GiB`** (**`-5.44 GiB`** vs Wave 9's `462.38 GiB`, **`0.0 MiB` swap** across all 4 Sparks, **ZERO OOM / ZERO layer or KV spill**).
 
 ---
 
@@ -130,47 +146,49 @@ Wave 9 (`ee83678` + `7cf112d`) pushes **multi-user exact-argmax Goodput to `1,56
 
 ### 5A. IQ Grading Leaderboard (`t=0.0`, Thinking OFF, Exact Batch Argmax)
 
-| Suite | Full-Suite Run (`7cf112d`) | Tokens | Wall Time | Aggregate Speed | Standalone Wave 9 Cold |
+| Suite | Wave 10 Full-Suite (`f1a4526`) | Tokens | Wall Time | Aggregate Speed | Delta vs Wave 9 |
 |---|---:|---:|---:|---:|---:|
-| **MMLU-Pro (200 balanced)** | **82.0% (164 / 200)** | 78,397 | 152.6 s | **513.8 tok/s** | **82.5% (165 / 200)** in 143.0 s (`+6.2 s` faster vs W8) |
-| **GSM8K (200)** | **97.0% (194 / 200)** | 37,110 | **66.8 s** | **555.7 tok/s** | **97.5% (195 / 200)** in 71.0 s |
-| **HumanEval (full 164)** | **93.3% (153 / 164)** | 28,971 | 53.8 s | **538.1 tok/s** | **95.7% (157 / 164)** @ **`569.8 tok/s`** (`+34.4%` vs W8 `423.9 tok/s`) |
+| **MMLU-Pro (200 balanced)** | **82.5% (165 / 200)** | 72,922 | 140.6 s | **518.6 tok/s** | **+0.5 pp**, `-12.0 s` |
+| **GSM8K (200)** | **97.5% (195 / 200)** | 36,561 | **60.7 s** | **601.9 tok/s** | **+0.5 pp**, `+46.2 tok/s` |
+| **HumanEval (full 164)** | **96.3% (158 / 164)** *(ALL-TIME HIGH)* | 26,736 | **46.1 s** | **580.2 tok/s** | **+3.0 pp**, `+42.1 tok/s` |
 
-*(Paired MMLU-Pro 100: **87.0% OFF / 83.0% ON**, `p=0.289`. Unit & parity checks: `spec_batch_test` = `25,138,178` checks / `0` failed; 72-slot `ctl_hi` cancel [slots `64..71`] + `kCtlPauseHi` pause = `64/64 ok`, `8/8 cancelled`, late resumed; lossless 64-token parity verified across `116..953` tokens.)*
+*(Paired MMLU-Pro 100: **88.0% OFF / 84.0% ON**, `p=0.289` — both `+1.0 pp` vs Wave 9! Unit & parity checks: `spec_batch_test` = `32,243,468` checks / `0` failed; `test_10e_exact` = `0`-bit diff across `M=1..16` for both `gemv_fp8w_f32_norm` and `gemv_mxf4_norm`; Wave 10C warm Packed CED & Turn-2 exact 40L warm packed = `16/16` exact factual recall & `16/16` exact string match.)*
 
 ### 5B. Long-Context Recall — RULER Suite (`16K – 256K`)
 
 | Depth | Multi-Needle (NIAH-4) | Aggregation (Exact / Near) | Multi-Hop QA | Overall RULER |
 |---:|:---:|:---:|:---:|---:|
 | 16K | **4/4 (100%)** | 1/3 (3/3 near) | **PASS** | 77.8% |
-| 32K | **4/4 (100%)** | 2/3 (2/3 near) | **PASS** | **88.9%** |
+| 32K | **4/4 (100%)** | 2/3 (3/3 near) | **PASS** | **88.9%** |
 | 64K | **4/4 (100%)** | 1/3 (3/3 near) | **PASS** | 77.8% |
-| 128K | **4/4 (100%)** | 0/3 (3/3 near) | **PASS** | 66.7% |
-| 256K | **4/4 (100%)** | 0/3 (3/3 near) | **PASS** | 66.7% |
-| **Aggregate** | **20/20 (100%)** | **4/15 exact (14/15 near)** | **5/5 (100%)** | **75.6%** (`100%` MN & QA) |
+| 128K | **4/4 (100%)** | 2/3 (3/3 near) | **PASS** | **88.9%** |
+| 256K | **4/4 (100%)** | 2/3 (3/3 near) | **PASS** | **88.9%** |
+| **Aggregate** | **20/20 (100%)** | **8/15 exact (15/15 = 100% near)** | **5/5 (100%)** | **84.4%** (`100%` MN, QA & near-AGG) |
 
-*(Standalone `verify_prefill.py` 24K needle recall: **PASS (`739184`)** at **`14,874 tok/s`**; 36K prefill **`16,418 tok/s`** (`2.19 s`).)*
+*(Standalone `verify_prefill.py` 24K needle recall: **PASS (`739184`)** at `14,167 tok/s`; 36K prefill **`16,383 tok/s`** (`2.20 s`).)*
 
 ### 5C. Exact Perplexity & KL-Divergence vs. Strictly Lossless Baseline
 
 Measured directly from the GPU LM head (`DSGB10_STEP_LOG` + `DSGB10_FORCE_NTOP=20`) on 12 fixed prompts (`2,292` lossless tokens, `t=0.0`):
 
-| Metric | Strictly Lossless Baseline | Wave 7B (`8fdcb2b`) | Wave 8 (`4364327`) | **Wave 9 (`7cf112d`)** |
+| Metric | Strictly Lossless Baseline | Wave 7B (`8fdcb2b`) | Wave 8–9 (`7cf112d`) | **Wave 10 (`f1a4526`)** |
 |---|---:|---:|---:|---:|
-| **Mean NLL** | `0.11188` | `0.48916` | `0.48124` | **`0.48124`** *(bit-identical)* |
-| **Perplexity (`exp(NLL)`)** | **1.1184** | `1.6310` | `1.6181` | **`1.6181`** *(bit-identical)* |
+| **Mean NLL** | `0.11188` | `0.48916` | `0.48124` | **`0.44697`** *(improved!)* |
+| **Perplexity (`exp(NLL)`)** | **1.1184** | `1.6310` | `1.6181` | **`1.5636`** *(`-0.0545` better!)* |
 | **Prefill First-Token Forward KL** | `0.0000` | `0.02410 nats` | `0.02097 nats` | **`0.02097 nats`** *(bit-identical)* |
-| **Matched-Prefix Decode Forward KL** | `0.0000` | `0.18002 nats` | `0.17658 nats` | **`0.17658 nats`** *(bit-identical)* |
-| **Mean Exact Greedy Prefix Match** | `192.0 tok` | `7.4 tok` | `7.9 tok` | **`7.9 tok`** *(bit-identical)* |
+| **Matched-Prefix Decode Forward KL** | `0.0000` | `0.18002 nats` | `0.17658 nats` | **`0.10606 nats`** *(**`-40.0%` better!**)* |
+| **Mean Exact Greedy Prefix Match** | `192.0 tok` | `7.4 tok` | `7.9 tok` | **`11.9 tok`** *(**`+50.6%` longer!**)* |
 
-### 5D. Structured Output, Tool Calling, `COPY=1` File Edits, Spot Checks & 4K Degeneration
+### 5D. Structured Output, Tool Calling, Warm Burst, `COPY=1` File Edits, Spot Checks & 4K Degeneration
 
 - **Structured JSON & Tool Calling (`DSGB10_DSML_EXACT=1`):**
-  - Full-suite cells: **100% Tools** (`8/8`); **91.7% JSON** (`11/12`: `3/3` in `off_long`, `on_short`, `on_long`; `2/3` in `off_short`).
-  - Wave 9 Multi-Mode Tool-Calling Stress (64 calls across `c=1 T=0.0`, `c=1 T=0.26`, `c=16 OFF`, `c=16 ON`): **`0 / 64` leaked DSML, `0 / 64` invalid JSON** (`16/16` across all OFF modes; `14/16` `c=16 ON`, `0` leaks) — preserving Wave 7C's **`0 / 764` BFCL v3** leak guarantee.
-- **`COPY=1` Exact-Solo Verbatim File Edit & OpenAI `prediction` (`DSGB10_EXACT_SOLO=136`, 72 slots live):**
-  - 3.8K-token Python file single-line edit (`pt=3,841`, `ct=3,789`): **`484.6 tok/s` end-to-end (`7.82 s`, `509.6 tok/s` pure decode, `+62%` vs `305.0 tok/s` `COPY=0`)** with **100% bit-exact verbatim output** (`ok=True`).
+  - Full-suite matrix across all 4 cells (`off_short`, `off_long`, `on_short`, `on_long`): **100% JSON (`12/12`) & 100% Tools (`8/8`)**, **`0` leaked DSML / `0` invalid JSON** (preserving Wave 7C's `0 / 764` BFCL v3 leak guarantee).
+- **Wave 10C Shared-Prefix Warm Burst (`DSGB10_BATCH_PREFILL_WARM=1`, Packed CED):**
+  - 16-agent 7.1K shared-system-prompt burst (`5,872` new tokens): **TTFT p50 `735.3 ms` (`2.49×`), p95 `741.7 ms` (`4.40×` vs `3,260.8 ms` sequential), `16/16` exact factual recall**.
+  - Post-suite 16-agent 9.3K shared-system-prompt burst (`pt=9,299`): **TTFT p50 `790.0 ms`, p95 `796.0 ms`, `1.20 s` wall, `16/16` recall**.
+- **`COPY=1` Exact-Solo Verbatim File Edit & OpenAI `prediction` (`DSGB10_EXACT_SOLO=136`, 96 slots live):**
+  - 3.2K-token C++ header verbatim edit (`pt=3,231`, `ct=3,180`): **`520.6 tok/s` pure decode / `488.6–515.3 tok/s` end-to-end (`63.6 ms` cached TTFT, `6.17 s` wall)**, 100% bit-exact (`ok=True`).
 - **Spot Checks:** **5/6 OFF** & **6/6 ON**.
 - **4K Anti-Degeneration (`DSGB10_RELAX_NOREP=2048`):**
-  - 4K Long-Out OFF: **PASS** (`4,096 tok` @ **`242.2 tok/s`**, `rep16 = 0.0012`).
-  - 4K Long-Out ON: **PASS** (`4,096 tok` @ **`244.7 tok/s`**, `rep16 = 0.0060`).
+  - 4K Long-Out OFF: **PASS** (`4,096 tok` @ **`253.4 tok/s`**, `rep16 = 0.0006`).
+  - 4K Long-Out ON: **PASS** (`4,096 tok` @ **`237.2 tok/s`**, `rep16 = 0.0067`).
