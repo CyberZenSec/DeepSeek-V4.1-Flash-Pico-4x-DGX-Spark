@@ -8,6 +8,8 @@
 #include "kernels/common.cuh"
 #include "kernels/dsk.h"
 
+#include <algorithm>
+
 namespace dsk {
 
 namespace {
@@ -357,14 +359,15 @@ __global__ void __launch_bounds__(256) k_quant_bf16_l2_to_fp8_l1(const uint8_t* 
   if (lane == 0) S8[blk] = (uint8_t)e;
 }
 
-template <int MT, bool kWoa, bool kHi = false>
+template <int MT, bool kWoa, bool kHi = false, bool NORM = false>
 __global__ void __launch_bounds__(512) k_gemv_mxf4(const uint8_t* __restrict__ xq, const uint8_t* __restrict__ xs,
                                                    int M, const uint8_t* __restrict__ W4,
                                                    const uint8_t* __restrict__ S4, int N, int K, int group_rows,
                                                    __nv_bfloat16* __restrict__ yb, uint8_t* __restrict__ oq,
-                                                   uint8_t* __restrict__ os, int wn, int wk) {
+                                                   uint8_t* __restrict__ os, int wn, int wk, NormIn nin) {
+  static_assert(!NORM || (!kWoa && !kHi), "k_gemv_mxf4 NORM supports non-woa M <= kLowRows");
   constexpr int RB = kHi ? kMaxRows : kLowRows, kU = (MT == 2) ? 2 : 4;
-  extern __shared__ float red[];  // [wk][RB][rows_cta]
+  extern __shared__ float red[];  // [wk][RB][rows_cta] (NORM: >= 256+RB, then sxq[M][K+32] + sxs[M][K/32])
   const int rows_cta = wn * 16 * MT;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int wi_n = warp % wn, wi_k = warp / wn;
@@ -374,12 +377,14 @@ __global__ void __launch_bounds__(512) k_gemv_mxf4(const uint8_t* __restrict__ x
   const bool live = g < M, live2 = kHi && (g + 8 < M), odd = (lane & 1) != 0;
   const bool slive = odd ? live2 : live;
 
+  uint8_t* const sxq = reinterpret_cast<uint8_t*>(red + max(wk * RB * rows_cta, 256 + RB));
+  uint8_t* const sxs = sxq + (size_t)M * (K + 32);
   const int grp = kWoa ? (n_cta / group_rows) : 0;
   const int ng = kWoa ? (N / group_rows) : 1;
-  const int ldx = ng * K, lds = ng * KB;
-  const uint8_t* arow = xq + (size_t)(live ? g : 0) * ldx + (size_t)grp * K + 8 * t;
+  const int ldx = NORM ? (K + 32) : ng * K, lds = NORM ? KB : ng * KB;
+  const uint8_t* arow = (NORM ? sxq : xq) + (size_t)(live ? g : 0) * ldx + (size_t)grp * K + 8 * t;
   const uint8_t* arow2 = xq + (size_t)(live2 ? g + 8 : 0) * ldx + (size_t)grp * K + 8 * t;
-  const uint8_t* srowa = xs + (size_t)(slive ? (odd ? g + 8 : g) : 0) * lds + (size_t)grp * KB;
+  const uint8_t* srowa = (NORM ? sxs : xs) + (size_t)(slive ? (odd ? g + 8 : g) : 0) * lds + (size_t)grp * KB;
 
   const uint8_t* wrow[MT];
   const uint8_t* srow[MT];
@@ -413,8 +418,12 @@ __global__ void __launch_bounds__(512) k_gemv_mxf4(const uint8_t* __restrict__ x
     for (int u = 0; u < kU; ++u) {
       if (p + u >= p1) break;
       const int kb0 = 2 * (p + u), kb1 = kb0 + 1;
-      const uint2 a0 = live ? __ldg(reinterpret_cast<const uint2*>(arow + kb0 * 32)) : make_uint2(0, 0);
-      const uint2 a1 = live ? __ldg(reinterpret_cast<const uint2*>(arow + kb1 * 32)) : make_uint2(0, 0);
+      const uint2 a0 = live ? (NORM ? *reinterpret_cast<const uint2*>(arow + kb0 * 32)
+                                    : __ldg(reinterpret_cast<const uint2*>(arow + kb0 * 32)))
+                            : make_uint2(0, 0);
+      const uint2 a1 = live ? (NORM ? *reinterpret_cast<const uint2*>(arow + kb1 * 32)
+                                    : __ldg(reinterpret_cast<const uint2*>(arow + kb1 * 32)))
+                            : make_uint2(0, 0);
       uint2 a2 = make_uint2(0, 0), a3 = make_uint2(0, 0);
       if constexpr (kHi) {
         if (live2) {
@@ -422,8 +431,8 @@ __global__ void __launch_bounds__(512) k_gemv_mxf4(const uint8_t* __restrict__ x
           a3 = __ldg(reinterpret_cast<const uint2*>(arow2 + kb1 * 32));
         }
       }
-      const uint32_t sfa0 = slive ? __ldg(srowa + kb0) : 127u;
-      const uint32_t sfa1 = slive ? __ldg(srowa + kb1) : 127u;
+      const uint32_t sfa0 = slive ? (NORM ? (uint32_t)srowa[kb0] : (uint32_t)__ldg(srowa + kb0)) : 127u;
+      const uint32_t sfa1 = slive ? (NORM ? (uint32_t)srowa[kb1] : (uint32_t)__ldg(srowa + kb1)) : 127u;
 #pragma unroll
       for (int i = 0; i < MT; ++i) {
         const uint4 w = b[u][i];
@@ -443,6 +452,12 @@ __global__ void __launch_bounds__(512) k_gemv_mxf4(const uint8_t* __restrict__ x
   load(ba, sa, p0);
   pdl_launch_dependents();
   pdl_wait();
+  if constexpr (NORM) {
+    const bool first = blockIdx.x == 0;
+    rmsnorm_rows<RB>(nin.x, K, nin.w, M, K, nin.eps, red, nullptr, 0, sxq, K + 32, sxs,
+                     first ? nin.q : nullptr, first ? nin.qs : nullptr);
+    __syncthreads();
+  }
   for (int p = p0; p < p1; p += 2 * kU) {
     if (p + kU < p1) load(bb, sb, p + kU);
     comp(ba, sa, p);
@@ -519,14 +534,46 @@ void gemv_mxf4(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W4, c
   const size_t smem = (size_t)cfg.wk * (hi ? kMaxRows : kLowRows) * rows_cta * 4;
   switch (cfg.mt) {
     case 1:
-      launch_pdl(hi ? k_gemv_mxf4<1, false, true> : k_gemv_mxf4<1, false, false>, dim3(N / rows_cta),
-                 dim3(32 * cfg.wn * cfg.wk), smem, st, cfg.pdl, xq, xs, M, W4, S4, N, K, 0, y, nullptr, nullptr, cfg.wn, cfg.wk);
+      launch_pdl(hi ? k_gemv_mxf4<1, false, true, false> : k_gemv_mxf4<1, false, false, false>, dim3(N / rows_cta),
+                 dim3(32 * cfg.wn * cfg.wk), smem, st, cfg.pdl, xq, xs, M, W4, S4, N, K, 0, y, nullptr, nullptr, cfg.wn, cfg.wk,
+                 NormIn{});
       break;
     case 2:
-      launch_pdl(hi ? k_gemv_mxf4<2, false, true> : k_gemv_mxf4<2, false, false>, dim3(N / rows_cta),
-                 dim3(32 * cfg.wn * cfg.wk), smem, st, cfg.pdl, xq, xs, M, W4, S4, N, K, 0, y, nullptr, nullptr, cfg.wn, cfg.wk);
+      launch_pdl(hi ? k_gemv_mxf4<2, false, true, false> : k_gemv_mxf4<2, false, false, false>, dim3(N / rows_cta),
+                 dim3(32 * cfg.wn * cfg.wk), smem, st, cfg.pdl, xq, xs, M, W4, S4, N, K, 0, y, nullptr, nullptr, cfg.wn, cfg.wk,
+                 NormIn{});
       break;
     default: die("gemv_mxf4: mt=%d", cfg.mt);
+  }
+}
+
+template <int MT>
+void launch_mxf4_norm(const NormIn& nin, int M, const uint8_t* W4, const uint8_t* S4, int N, int K,
+                      __nv_bfloat16* y, GemvCfg cfg, cudaStream_t st) {
+  const int rows_cta = cfg.wn * 16 * MT;
+  const size_t smem = (size_t)std::max(cfg.wk * kLowRows * rows_cta, 256 + kLowRows) * sizeof(float) +
+                      (size_t)M * (K + 32 + K / 32);
+  static size_t attr = 48 * 1024;
+  if (smem > attr) {
+    CUDA_CHECK(cudaFuncSetAttribute(k_gemv_mxf4<MT, false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
+    attr = smem;
+  }
+  launch_pdl(k_gemv_mxf4<MT, false, false, true>, dim3(N / rows_cta), dim3(32 * cfg.wn * cfg.wk), smem, st, cfg.pdl,
+             (const uint8_t*)nullptr, (const uint8_t*)nullptr, M, W4, S4, N, K, 0, y, (uint8_t*)nullptr,
+             (uint8_t*)nullptr, cfg.wn, cfg.wk, nin);
+}
+
+void gemv_mxf4_norm(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* W4,
+                    const uint8_t* S4, int N, int K, __nv_bfloat16* y, GemvCfg cfg, cudaStream_t st, uint8_t* q_out,
+                    uint8_t* qs_out) {
+  const int rows_cta = cfg.wn * 16 * cfg.mt;
+  if (M < 1 || M > kLowRows || cfg.wn < 1 || cfg.wk < 1 || cfg.wn * cfg.wk > 16 || K % 256 || N % rows_cta)
+    die("gemv_mxf4_norm: M=%d N=%d K=%d mt=%d wn=%d wk=%d", M, N, K, cfg.mt, cfg.wn, cfg.wk);
+  const NormIn nin{x, norm_w, eps, nullptr, q_out, qs_out};
+  switch (cfg.mt) {
+    case 1: launch_mxf4_norm<1>(nin, M, W4, S4, N, K, y, cfg, st); break;
+    case 2: launch_mxf4_norm<2>(nin, M, W4, S4, N, K, y, cfg, st); break;
+    default: die("gemv_mxf4_norm: mt=%d", cfg.mt);
   }
 }
 
@@ -537,8 +584,8 @@ void gemv_mxf4_woa(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W
     die("gemv_mxf4_woa: M=%d N=%d K=%d gr=%d mt=%d wn=%d wk=%d", M, N, K, group_rows, cfg.mt, cfg.wn, cfg.wk);
   const bool hi = M > kLowRows;
   const size_t smem = (size_t)cfg.wk * (hi ? kMaxRows : kLowRows) * 32 * 4;
-  launch_pdl(hi ? k_gemv_mxf4<1, true, true> : k_gemv_mxf4<1, true, false>, dim3(N / 32), dim3(32 * cfg.wn * cfg.wk),
-             smem, st, cfg.pdl, xq, xs, M, W4, S4, N, K, group_rows, nullptr, oq, os, cfg.wn, cfg.wk);
+  launch_pdl(hi ? k_gemv_mxf4<1, true, true, false> : k_gemv_mxf4<1, true, false, false>, dim3(N / 32), dim3(32 * cfg.wn * cfg.wk),
+             smem, st, cfg.pdl, xq, xs, M, W4, S4, N, K, group_rows, nullptr, oq, os, cfg.wn, cfg.wk, NormIn{});
 }
 
 

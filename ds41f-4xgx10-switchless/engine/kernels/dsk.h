@@ -177,6 +177,10 @@ void gemv_woa_rows(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_
 // The same widening with one group (every row reads all of x [M][K]) and fp32 out: DSpark's FP8 head.
 void gemv_fp8w_f32(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, float* yf,
                    GemvCfg cfg, cudaStream_t st);
+// Wave 10E: fused RMSNorm + FP8-weight fp32 GEMV (ffn_norm + gate_8, CTA 0 also writes act_quant q_out/qs_out).
+void gemv_fp8w_f32_norm(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* W,
+                        const uint8_t* S, int N, int K, float* yf, GemvCfg cfg, cudaStream_t st,
+                        uint8_t* q_out = nullptr, uint8_t* qs_out = nullptr);
 // ---- gemv_fp4.cu: the same with MXFP4 weights (DSpark's head as MXFP4, dspark::head_fp4): W e2m1 [N/8][K/128]
 // [8 rows][4][16 B] (lane (g, t) of a tile: row g's k = 128j + 16t + i, then 128j + 64 + 16t + i, i = 0..15, low
 // nibble first), S ue8m0 [N/8][K/128][8 rows][4] (per row, one per 32 values; at most 128). M <= 8, mt 1, 2 or
@@ -191,6 +195,10 @@ void quant_fp8_to_mxf4_l3(const uint8_t* W8, const uint8_t* S8, uint8_t* W4, uin
                           cudaStream_t st);
 void gemv_mxf4(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W4, const uint8_t* S4, int N, int K,
                __nv_bfloat16* y, GemvCfg cfg, cudaStream_t st);
+// Wave 10E: fused RMSNorm + act_quant + MXFP4 decode GEMV (M <= kLowRows, e.g. q_norm + wqb_4; CTA 0 optionally writes q_out/qs_out).
+void gemv_mxf4_norm(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* W4,
+                    const uint8_t* S4, int N, int K, __nv_bfloat16* y, GemvCfg cfg, cudaStream_t st,
+                    uint8_t* q_out = nullptr, uint8_t* qs_out = nullptr);
 void gemv_mxf4_woa(const uint8_t* xq, const uint8_t* xs, int M, const uint8_t* W4, const uint8_t* S4, int N, int K,
                    int group_rows, uint8_t* oq, uint8_t* os, GemvCfg cfg, cudaStream_t st);
 // Wave 5C: BF16-L2 -> FP8-L1 startup quantizer (for DSGB10_DEC_GATE=1).

@@ -100,7 +100,7 @@ __device__ __forceinline__ void gemv16_body(const __nv_bfloat16* __restrict__ x,
                                             float* __restrict__ yf, __nv_bfloat16* __restrict__ yb,
                                             uint8_t* __restrict__ q, uint8_t* __restrict__ qs, int wn, int wk,
                                             NormIn nin) {
-  static_assert(!NORM || (FMT != kWOA && !CC), "the norm prologue is for the bf16 tensor-core path");
+  static_assert(!NORM || !CC, "the norm prologue is for the tensor-core path");
   static_assert(RB == kLowRows || (RB == kMaxRows && !CC), "9..16 rows: tensor cores");
   constexpr bool kHi = RB > kLowRows;     // rows 8..15 in the upper half
   constexpr bool kSx = NORM && !kHi;      // the normed rows in shared memory (otherwise normed as read)
@@ -139,10 +139,10 @@ __device__ __forceinline__ void gemv16_body(const __nv_bfloat16* __restrict__ x,
   const uint64_t rawq = FMT == kBF16X ? reinterpret_cast<uint64_t>(W + bf16x_raw_off(T) + 16 * lane) - (1ull << 40) : 0;
   // MMA: this lane's activation row (kHi: and row g + 8); CC: all rows, read per step
   __nv_bfloat16* sx = reinterpret_cast<__nv_bfloat16*>(red + max(wk * RB * rows_cta, 256 + RB));
-  const __nv_bfloat16* xrow = kSx ? sx + (live ? g : 0) * (K + 32) + 8 * t
+  const __nv_bfloat16* xrow = kSx ? sx + (live ? g : 0) * (K + 32) + (kB16 ? 8 : 16) * t
                                   : (NORM ? nin.x : x) + (size_t)(live ? g : 0) * ldx + xoff + (kB16 ? 8 : 16) * t;
   const __nv_bfloat16* xrow2 = (NORM ? nin.x : x) + (size_t)(live2 ? g + 8 : 0) * ldx + xoff + (kB16 ? 8 : 16) * t;
-  const __nv_bfloat16* nwrow = NORM ? nin.w + 8 * t : nullptr;  // kHi NORM: the norm weight, and the rows' 1/rms
+  const __nv_bfloat16* nwrow = NORM ? nin.w + (kB16 ? 8 : 16) * t : nullptr;  // kHi NORM: the norm weight, and the rows' 1/rms
   float rr = 0.f, rr2 = 0.f;
 
   float c[MT][4];
@@ -198,7 +198,10 @@ __device__ __forceinline__ void gemv16_body(const __nv_bfloat16* __restrict__ x,
           }
         } else {
           uint4 a0 = make_uint4(0, 0, 0, 0), a1 = a0;
-          if (live) a0 = __ldg(reinterpret_cast<const uint4*>(xrow + k0)), a1 = __ldg(reinterpret_cast<const uint4*>(xrow + k0 + 8));
+          if (live) {
+            a0 = NORM ? *reinterpret_cast<const uint4*>(xrow + k0) : __ldg(reinterpret_cast<const uint4*>(xrow + k0));
+            a1 = NORM ? *reinterpret_cast<const uint4*>(xrow + k0 + 8) : __ldg(reinterpret_cast<const uint4*>(xrow + k0 + 8));
+          }
 #pragma unroll
           for (int i = 0; i < MT; ++i) {
             uint32_t wv[8];
@@ -228,9 +231,22 @@ __device__ __forceinline__ void gemv16_body(const __nv_bfloat16* __restrict__ x,
           }
         } else {
           uint4 a0 = make_uint4(0, 0, 0, 0), a1 = a0, a2 = a0, a3 = a0;  // row g: a0, a1; row g + 8: a2, a3
-          if (live) a0 = __ldg(reinterpret_cast<const uint4*>(xrow + k0)), a1 = __ldg(reinterpret_cast<const uint4*>(xrow + k0 + 8));
-          if (live2)
-            a2 = __ldg(reinterpret_cast<const uint4*>(xrow2 + k0)), a3 = __ldg(reinterpret_cast<const uint4*>(xrow2 + k0 + 8));
+          if constexpr (NORM) {
+            const uint4 wn0 = __ldg(reinterpret_cast<const uint4*>(nwrow + k0));
+            const uint4 wn1 = __ldg(reinterpret_cast<const uint4*>(nwrow + k0 + 8));
+            if (live) {
+              a0 = rmsnorm8(__ldg(reinterpret_cast<const uint4*>(xrow + k0)), wn0, rr);
+              a1 = rmsnorm8(__ldg(reinterpret_cast<const uint4*>(xrow + k0 + 8)), wn1, rr);
+            }
+            if (live2) {
+              a2 = rmsnorm8(__ldg(reinterpret_cast<const uint4*>(xrow2 + k0)), wn0, rr2);
+              a3 = rmsnorm8(__ldg(reinterpret_cast<const uint4*>(xrow2 + k0 + 8)), wn1, rr2);
+            }
+          } else {
+            if (live) a0 = __ldg(reinterpret_cast<const uint4*>(xrow + k0)), a1 = __ldg(reinterpret_cast<const uint4*>(xrow + k0 + 8));
+            if (live2)
+              a2 = __ldg(reinterpret_cast<const uint4*>(xrow2 + k0)), a3 = __ldg(reinterpret_cast<const uint4*>(xrow2 + k0 + 8));
+          }
 #pragma unroll
           for (int i = 0; i < MT; ++i) {
             uint32_t wv[8];
@@ -1287,6 +1303,27 @@ void gemv_woa_rows(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_
 void gemv_fp8w_f32(const __nv_bfloat16* x, int M, const uint8_t* W, const uint8_t* S, int N, int K, float* yf,
                    GemvCfg cfg, cudaStream_t st) {
   dispatch16<kWOA>(x, M, W, S, N, K, N, yf, nullptr, nullptr, nullptr, cfg, false, st);
+}
+
+void gemv_fp8w_f32_norm(const __nv_bfloat16* x, const __nv_bfloat16* norm_w, float eps, int M, const uint8_t* W,
+                        const uint8_t* S, int N, int K, float* yf, GemvCfg cfg, cudaStream_t st, uint8_t* q_out,
+                        uint8_t* qs_out) {
+  if (M < 1 || M > kMaxRows || cfg.wn * cfg.wk > 16 || K % 256)
+    die("gemv_fp8w_f32_norm: unsupported call M=%d K=%d", M, K);
+  const NormIn nin{x, norm_w, eps, nullptr, q_out, qs_out};
+  if (M > kLowRows) {
+    switch (cfg.mt) {
+      case 1: launch16<kWOA, 1, false, true, kMaxRows>(nullptr, M, W, S, N, K, N, yf, nullptr, nullptr, nullptr, cfg, st, nin); break;
+      case 2: launch16<kWOA, 2, false, true, kMaxRows>(nullptr, M, W, S, N, K, N, yf, nullptr, nullptr, nullptr, cfg, st, nin); break;
+      default: die("gemv_fp8w_f32_norm: mt=%d", cfg.mt);
+    }
+    return;
+  }
+  switch (cfg.mt) {
+    case 1: launch16<kWOA, 1, false, true>(nullptr, M, W, S, N, K, N, yf, nullptr, nullptr, nullptr, cfg, st, nin); break;
+    case 2: launch16<kWOA, 2, false, true>(nullptr, M, W, S, N, K, N, yf, nullptr, nullptr, nullptr, cfg, st, nin); break;
+    default: die("gemv_fp8w_f32_norm: mt=%d", cfg.mt);
+  }
 }
 
 }  // namespace dsk
