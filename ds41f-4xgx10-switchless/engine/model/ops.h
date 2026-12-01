@@ -25,7 +25,7 @@ enum : int32_t { kSpecOff = 0, kSpecGiven = 1, kSpecVerify = 2 };
 // - kGateMarginal: draft j while survival[j - 1] >= thresh * (step_ms[j] - step_ms[j - 1]), thresh then
 //   being the tokens per ms of the steps so far.
 enum : int32_t { kGateThresh = 0, kGateRatio = 1, kGateMarginal = 2 };
-constexpr int kMaxSess = 60;  // sessions in a step, at most (docs/batching.md, B2; wide64: up to 32 slots)
+constexpr int kMaxSess = 72;  // sessions in a step, at most (docs/batching.md, B2; wide64: up to 32 slots)
 // The runner's kernels whose launch geometry holds the rows (sample's grid and posted bytes, fused.cu's block
 // sizes) launch as they did before B4 up to kLowRows rows, and sized for kMaxRows past them (as dsk's
 // row_budget): a step of at most 8 rows runs the kernels and launches it ran.
@@ -125,7 +125,8 @@ enum : uint32_t { kSampApprox = 1 };
 struct SampleOut {
   uint32_t seq;       // StepIn::step + 1, written last
   uint32_t pad_seq_;  // 8-byte alignment for 64-bit ctl
-  uint64_t ctl;       // rank 0's control word (64-bit: slots 0..31 + kCtlPause)
+  uint64_t ctl;       // rank 0's control word lo (bits 0..63: slots 0..63)
+  uint64_t ctl_hi;    // rank 0's control word hi (bits 0..62: slots 64..126, bit 63: kCtlPauseHi)
   int32_t rows;  // rows of row[]: the step's rows; a verify step's: the tokens it emits (accepted drafts,
                  // then the token after them), row[j] and top_*[j] from row j's distribution
   int32_t n_top;  // the most top logprobs of any session; row r has its own session's n_top

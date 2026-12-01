@@ -22,7 +22,7 @@ constexpr int kMaxRows = 480;
 // kDecodeRows + 1 .. kMaxRows rows (several sessions' rows, launch_batch) run the wide body: the dense projections as
 // prefill GEMMs, the MoE as moe_prefill, the attention side in groups of kDecodeRows rows.
 constexpr int kDecodeRows = 16;
-constexpr int kMaxSlots = 60;               // session slots (Options::slots): live sessions' states, at most
+constexpr int kMaxSlots = 72;               // session slots (Options::slots): live sessions' states, at most
 // Rows of one session in a step, at most, whatever kMaxRows is: the attention kernels' contract for a
 // step's slot table. attn::decode_prep's fused compressor emit and carry race across CTAs at 16 rows of
 // one session (the step runs kv_write and compressor_emit, safe at 16, but the contract holds for any

@@ -132,7 +132,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
   __shared__ __align__(16) RowCand all[PER][kRanks];
   __shared__ float uv[kRanks * kCand];
   __shared__ int ui[kRanks * kCand];
-  __shared__ uint64_t s_ctl;
+  __shared__ uint64_t s_ctl, s_ctl_hi;
 
   wait_prev();
   const int t = threadIdx.x;
@@ -140,8 +140,9 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
   const uint64_t s = comm::next_seq(ch);
   uint8_t* sb = comm::send_buf(ch, s);
   if (blockIdx.x == 0 && t == 0) {
-    const uint64_t c = ch.rank == 0 ? *reinterpret_cast<const volatile uint64_t*>(ctl) : 0ull;
-    *reinterpret_cast<uint4*>(sb) = make_uint4((uint32_t)c, (uint32_t)(c >> 32), 0, 0);
+    const uint64_t c0 = ch.rank == 0 ? *reinterpret_cast<const volatile uint64_t*>(ctl) : 0ull;
+    const uint64_t c1 = ch.rank == 0 ? *reinterpret_cast<const volatile uint64_t*>(ctl + 1) : 0ull;
+    *reinterpret_cast<uint4*>(sb) = make_uint4((uint32_t)c0, (uint32_t)(c0 >> 32), (uint32_t)c1, (uint32_t)(c1 >> 32));
   }
 #define ROW_PARAMS                                                                                          \
   const StepSamp sp = in->samp[min(max(b < R ? in->sess[b] : 0, 0), kMaxSess - 1)]; /* row b's session's */ \
@@ -287,6 +288,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
   if (t == 0) {
     const uint4 hv = comm::ld_cv16(comm::src(ch, s, 0));
     s_ctl = (uint64_t)hv.x | ((uint64_t)hv.y << 32);
+    s_ctl_hi = (uint64_t)hv.z | ((uint64_t)hv.w << 32);
   }
   comm::finish_grid(ch, s);  // starts with a barrier: the copies above are done
 
@@ -485,6 +487,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
     *counter = 0;
     __threadfence_system();
     o.ctl = s_ctl;
+    o.ctl_hi = s_ctl_hi;
     int nt = 0;  // the most of any session's
     for (int i = 0; i < min(in->nsess, kMaxSess); ++i) nt = max(nt, min(max(in->samp[i].n_top, 0), kTopLogprobs));
     o.n_top = nt;
@@ -624,6 +627,7 @@ __global__ void k_stamp_nohead(const StepIn* in, SampleOut* outs) {
   SampleOut& o = outs[in->step % kOutSlots];
   o.rows = in->rows;
   o.ctl = 0;
+  o.ctl_hi = 0;
   o.n_top = 0;
   __threadfence_system();
   st_release_sys_u32(&o.seq, in->step + 1);

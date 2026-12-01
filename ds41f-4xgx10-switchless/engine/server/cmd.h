@@ -203,7 +203,12 @@ struct BatchEntry {
   model::Sampling sp{};
   double spec_tok = 1, spec_ms = 0;  // kCmdSpecBatch: the entry's drafts' rate (SpecRate) to start from
 };
-constexpr uint64_t kCtlPause = 1ull << 63;
+constexpr uint64_t kCtlPauseHi = 1ull << 63;
+inline bool ctl_any(const model::SampleOut& o) { return (o.ctl | o.ctl_hi) != 0; }
+inline bool ctl_slot(const model::SampleOut& o, int slot) {
+  return slot < 64 ? ((o.ctl & (1ull << slot)) != 0) : ((o.ctl_hi & (1ull << (slot - 64))) != 0);
+}
+inline bool ctl_pause(const model::SampleOut& o) { return (o.ctl_hi & kCtlPauseHi) != 0; }
 enum : uint32_t { kBatchSolo = 1 };  // kCmdBatch's flags
 struct BatchEnd {
   int sampled = 0;  // tokens sampled: tok_1 .. tok_sampled

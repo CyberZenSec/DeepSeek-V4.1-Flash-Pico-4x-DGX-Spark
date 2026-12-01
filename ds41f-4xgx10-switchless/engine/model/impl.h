@@ -169,7 +169,7 @@ struct Model::Impl {
   uint32_t* in_ctr;          // device: steps started (step_in's slot)
   int32_t* fb;               // device [kMaxRows]: the last step's sampled tokens
   ops::SampleOut* out_h;     // pinned ring [kOutSlots]
-  uint64_t* ctl_h;           // pinned: rank 0's 64-bit control word
+  uint64_t* ctl_h;           // pinned [2]: rank 0's 128-bit control word (lo, hi)
   uint32_t* samp_ctr;        // device: the sampler's completion count
   int32_t* dsml_state = nullptr;  // device [2 * kMaxUnits]: per-slot active DSML (pos, tok) for exact tool calls
   uint64_t n_steps = 0;      // launched

@@ -292,9 +292,9 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
   }
   if (k < ops::kMaxSess) sn[k] = on ? n : -1;
   __syncthreads();
-  // Parallel 64-thread budget + wide-gate trimming (bit-identical tie-breaking: smallest survival, ties -> higher q).
-  __shared__ float sw_v[2];
-  __shared__ int sw_q[2];
+  // Parallel 128-thread (4-warp) budget + wide-gate trimming (bit-identical tie-breaking: smallest survival, ties -> higher q).
+  __shared__ float sw_v[4];
+  __shared__ int sw_q[4];
   __shared__ int s_rows, s_best_step;
   __shared__ uint8_t s_drop[kMaxRows];
   if (in->rbudget > 0) {
@@ -312,7 +312,9 @@ __global__ void k_spec_gate_batch_all(const ops::StepIn* in, ops::SpecState* ss,
       __syncthreads();
       float rv = sw_v[0];
       int rq = sw_q[0];
-      if (sw_q[1] >= 0 && (rq < 0 || sw_v[1] < rv || (sw_v[1] == rv && sw_q[1] > rq))) rv = sw_v[1], rq = sw_q[1];
+#pragma unroll
+      for (int w = 1; w < 4; ++w)
+        if (sw_q[w] >= 0 && (rq < 0 || sw_v[w] < rv || (sw_v[w] == rv && sw_q[w] > rq))) rv = sw_v[w], rq = sw_q[w];
       __syncthreads();
       out_v = rv;
       return rq;
@@ -1374,9 +1376,9 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
   if (!cg) sp.bnodes = nodes;
   // the gates, one kernel over the entries on, then the publication
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, tail.data(), nullptr, tail.size(), mode));
-  static_assert(ops::kMaxSess <= 64, "k_spec_gate_batch_all: a thread per entry");
-  k_spec_gate_batch_all<<<1, 64, 0, st>>>(in_d, sp.ss, sp.draft->batch_tokens(0), 8, sp.draft->batch_survival(0), 16,
-                                          out_h);
+  static_assert(ops::kMaxSess <= 128, "k_spec_gate_batch_all: a thread per entry");
+  k_spec_gate_batch_all<<<1, 128, 0, st>>>(in_d, sp.ss, sp.draft->batch_tokens(0), 8, sp.draft->batch_survival(0), 16,
+                                           out_h);
   k_spec_publish_batch<<<1, 32, 0, st>>>(in_d, out_h);
   CUDA_CHECK(cudaGetLastError());
   CUDA_CHECK(cudaStreamEndCapture(st, &cap));

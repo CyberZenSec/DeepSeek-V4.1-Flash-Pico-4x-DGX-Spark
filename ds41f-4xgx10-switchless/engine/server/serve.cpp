@@ -1810,7 +1810,7 @@ class Server {
     const double t_dec = now_s();
     issue(c);
     bcast_payload(ring_, e.data(), e.size() * sizeof(BatchEntry), 0);
-    uint64_t ctl = 0;
+    uint64_t ctl = 0, ctl_hi = 0;
     std::vector<std::vector<int32_t>> samples(n);
     std::vector<char> cancel(n, 0);
     // DSGB10_END_EARLY: the requests of this run whose DONE went out already (ended or cancelled). Their sessions stay
@@ -1829,7 +1829,9 @@ class Server {
       if (cancel[k]) return;
       if (Io::cancelled(f.rq)) {  // its slot's bit: it ends after the step that reads it
         cancel[k] = 1;
-        m_.set_ctl(ctl |= 1ull << e[k].slot);
+        if (e[k].slot < 64) ctl |= 1ull << e[k].slot;
+        else ctl_hi |= 1ull << (e[k].slot - 64);
+        m_.set_ctl(ctl, ctl_hi);
         if (early && f.t_done <= 0) end_now(f, fe::kCancelled);  // its tokens stop here; the run's end says cancelled too
         return;
       }
@@ -1841,8 +1843,8 @@ class Server {
       // ends, which frees one (its session no longer in flight)
       const bool ends = stop_id(f, t) || (int)f.out.size() >= (int)f.rq.h.max_new_tokens;
       if (early && ends) end_now(f, stop_id(f, t) ? fe::kStop : fe::kLength);  // the reasons the run's end gives it
-      if (!(ctl & kCtlPause) && (io_.submit_waiting() || !wait_.empty()) && (ends || gone > 0 || admissible()))
-        m_.set_ctl(ctl |= kCtlPause);
+      if (!(ctl_hi & kCtlPauseHi) && (io_.submit_waiting() || !wait_.empty()) && (ends || gone > 0 || admissible()))
+        m_.set_ctl(ctl, ctl_hi |= kCtlPauseHi);
     };
     std::vector<BatchEnd> end(n);
     std::vector<DecodeEnd> dend;
@@ -1853,7 +1855,7 @@ class Server {
     } else {
       end = batch_loop(m_, c, e, wd_, cb);
     }
-    if (ctl) m_.set_ctl(0);
+    if (ctl || ctl_hi) m_.set_ctl(0, 0);
     const double dt = now_s() - t_dec;
     std::string ends;
     for (int k = 0; k < n; ++k) {
