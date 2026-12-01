@@ -35,15 +35,15 @@ int draft_rows_batch();  // 5..kDraft
 inline int batch_ents() { return 16 / draft_rows_batch(); }             // entries of a narrow pass (the kernels' 16 rows)
 inline int batch_rows() { return batch_ents() * draft_rows_batch(); }  // its rows
 inline constexpr int kMaxAcc = 8;   // positions per accept() call
-inline constexpr int kMaxHidden = 576;  // rows of a main_hidden buffer, at most: a batch spec step's (Wave 10D: 96x6)
+inline constexpr int kMaxHidden = 640;  // rows of a main_hidden buffer, at most: a batch spec step's (Wave 11E: 126 slots)
 // A batch spec step's draft pass over several entries (Draft::draft_batch, docs/batching.md B3 phase 2a): a pass
 // takes at most kBatchEnts entries, kDraft rows each, within the kernels' 16 rows (dsk::kMaxRows,
 // attn::kMaxDecodeRows); kMaxEnts entries keep an anchor and results (the runner's ops::kMaxSess).
-inline constexpr int kMaxEnts = 96;  // blk7: kBatchEnts / kBatchRows are batch_ents() / batch_rows() above
+inline constexpr int kMaxEnts = 126; // blk7: kBatchEnts / kBatchRows are batch_ents() / batch_rows() above
 // wide64 (one-pass drafter): a pass of more than kBatchEnts entries (up to kWideEnts, kWideRows rows) runs its dense
 // projections as prefill GEMMs and its MoE as moe_prefill, the weights read once for every entry (~1 ulp from the
 // 15-row kernels: the drafts may differ, never the verified tokens). kCandStride: a pass's candidates per draft step.
-inline constexpr int kWideEnts = 96, kWideRows = kDraft * kWideEnts, kCandStride = kWideEnts;
+inline constexpr int kWideEnts = 126, kWideRows = kDraft * kWideEnts, kCandStride = kWideEnts;
 inline constexpr int kRanks = 4;
 inline constexpr int kDim = 5120, kHc = 4, kQLora = 1280;
 inline constexpr int kVocab = 129280, kVocabRank = kVocab / kRanks, kMarkov = 256;

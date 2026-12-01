@@ -326,7 +326,7 @@ __global__ void __launch_bounds__(256) markov_kernel(int j, const int* ids, cons
 
 // Wide single-read FP8 Markov kernel: 505 CTAs read mhead/mscale ONCE per chunk of <= kMarkovChunk entries
 // (41.5 KB static smem <= 48 KB; 1 launch for n<=72, 2 L2-hit passes for 73..96), skipping dead dl write.
-constexpr int kMarkovChunk = 72;
+constexpr int kMarkovChunk = 64;
 __global__ void __launch_bounds__(256) markov_wide_kernel(int j, int q0, int m, const int* ids, const Cand* gcand,
                                                           const uint16_t* membed, const uint8_t* mhead,
                                                           const uint8_t* mscale, const float* logits,
