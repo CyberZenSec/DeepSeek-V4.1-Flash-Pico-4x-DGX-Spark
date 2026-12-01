@@ -3,15 +3,15 @@
   "lossless_tokens": 2292,
   "wave3_tokens": 2292,
   "lossless_mean_nll": 0.11188,
-  "wave3_mean_nll": 0.48916,
+  "wave3_mean_nll": 0.48124,
   "lossless_perplexity": 1.1184,
-  "wave3_perplexity": 1.631,
-  "perplexity_delta": 0.5126,
-  "perplexity_rel_pct": 45.83,
-  "matched_prefix_kl_nats": 0.18002,
-  "matched_prefix_tokens": 101,
-  "prefill_first_tok_kl_nats": 0.0241,
-  "exact_prefix_match_mean_tok": 7.4,
+  "wave3_perplexity": 1.6181,
+  "perplexity_delta": 0.4997,
+  "perplexity_rel_pct": 44.68,
+  "matched_prefix_kl_nats": 0.17658,
+  "matched_prefix_tokens": 107,
+  "prefill_first_tok_kl_nats": 0.02097,
+  "exact_prefix_match_mean_tok": 7.9,
   "exact_prefix_match_per_prompt": [
     3,
     9,
@@ -24,7 +24,7 @@
     3,
     13,
     9,
-    22
+    28
   ],
-  "position_token_agree_pct": 5.45
+  "position_token_agree_pct": 5.63
 }

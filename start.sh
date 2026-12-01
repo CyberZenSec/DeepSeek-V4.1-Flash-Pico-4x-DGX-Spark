@@ -55,11 +55,15 @@ ARGS=(
   "--setenv" "DSGB10_PF_DP=1" "--setenv" "DSGB10_PF_SH=1"
   "--setenv" "DSGB10_PF_RSB=16,8,8"
   "--setenv" "DSGB10_DRAFT_MAX=7"
-  "--setenv" "DSGB10_REUSE_EXACT=1" "--setenv" "DSGB10_HEADG=2"
+  "--setenv" "DSGB10_REUSE_EXACT=1" "--setenv" "DSGB10_HEADG=2" "--setenv" "DSGB10_HEAD_GEMM=1"
+  "--setenv" "DSGB10_WIDE_PIPE=2" "--setenv" "DSGB10_WIDE_PIPE_BLOCKS=12"
   "--setenv" "DSGB10_GSAMPLE=1" "--setenv" "DSGB10_GCOUPLE=0.8"
   "--setenv" "DSGB10_GATE_SEP=1"
   "--setenv" "DSGB10_DRAFT_FP4=1"
-  "--setenv" "DSGB10_COPY=0"
+  "--setenv" "DSGB10_COPY=1" "--setenv" "DSGB10_COPY_ROWS=64" "--setenv" "DSGB10_COPY_SHARED=0"
+  "--setenv" "DSGB10_COPY_ENTER=32" "--setenv" "DSGB10_COPY_SW=1" "--setenv" "DSGB10_COPY_DELTA=1"
+  "--setenv" "DSGB10_EXACT_SOLO=136" "--setenv" "DSGB10_NORM_EXACT=1" "--setenv" "DSGB10_WIDE_EXACT=95"
+  "--setenv" "DSGB10_WIDE_EXACT_MT=2"
   "--setenv" "DSGB10_END_EARLY=1"
 )
 
