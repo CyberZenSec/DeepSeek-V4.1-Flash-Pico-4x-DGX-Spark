@@ -93,6 +93,7 @@ struct Weights {
   // before head8 and head_coded, a quarter of the head's bytes; the Markov head as FP8 (markov_fp8()), half its
   // bytes. The drafts' arithmetic changes with them, the tokens cannot.
   const uint8_t *head4 = nullptr, *head4_s = nullptr;      // dsk::gemv_fp4w_f32's layouts, [32320][5120]
+  const uint8_t *head4_l3 = nullptr, *head4_l3s = nullptr;  // Wave 11C: L3 MXFP4 batch head (488T mma_mxf4_k64, DSGB10_DRAFT_FP4 bit 64)
   const uint8_t *markov8 = nullptr, *markov8_s = nullptr;  // e4m3 [32320][256] (markov_fp8()), ue8m0 [1010][8]
 };
 // This rank's tensors from loaded weight files (the first file holding a loaded tensor of a name wins): the

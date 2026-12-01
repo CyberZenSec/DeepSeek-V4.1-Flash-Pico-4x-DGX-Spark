@@ -206,6 +206,8 @@ void quant_bf16_l2_to_fp8_l1(const uint8_t* W16, uint8_t* W8, uint8_t* S8, int N
 // Wave 5B: 488-TFLOPS Blackwell MXFP4 x MXFP4 prefill GEMM (linear-nibble xq4 + L3 MXFP4 weights).
 void gemm_mxf4_k64_p(const uint8_t* xq4, const uint8_t* xs4, int M, const uint8_t* W4, const uint8_t* S4, int N, int K,
                      __nv_bfloat16* y, cudaStream_t st);
+void gemm_mxf4_k64_f32_p(const uint8_t* xq4, const uint8_t* xs4, int M, const uint8_t* W4, const uint8_t* S4, int N,
+                         int K, float* yf, cudaStream_t st);
 // Wave 6A: 488-TFLOPS MXFP4 block-diagonal wo_a (quantizing output to MXFP4) and fused SwiGLU shared expert.
 void gemm_mxf4_woa_p(const uint8_t* xq4, const uint8_t* xs4, int M, const uint8_t* W4, const uint8_t* S4, int N, int K,
                      int group_rows, uint8_t* oq4, uint8_t* os4, cudaStream_t st);
@@ -391,6 +393,7 @@ struct MoePCfg {
   bool fp4_act = false;          // DSGB10_PF_MOE_FP4: xq/hq in lane-matched MXFP4 (488-TFLOPS mxf4 MMA)
   const uint8_t* sh_xq4 = nullptr;  // Wave 6A: MXFP4 shared-expert activations (uses w.sh_w1_4/w3_4/w2_4)
   const uint8_t* sh_xs4 = nullptr;
+  int tile_rows = 0;                // Wave 11C: 16 or 32 for small-bucket wide decode MoE (0: default 64)
 };
 void quant_mxf4_perm_p(const __nv_bfloat16* x, int M, int K, uint8_t* xq4, uint8_t* xs4, cudaStream_t st);
 void moe_prefill(const uint8_t* xq, const uint8_t* xs, int M, const int* idx, const float* wts, int E,

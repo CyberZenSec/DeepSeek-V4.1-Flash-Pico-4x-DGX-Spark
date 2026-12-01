@@ -1173,11 +1173,17 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       int b = e ? atoi(e) : 12;
       return b < 1 ? 1 : b > 48 ? 48 : b;
     }();
+    static const int wide_moe_bm = [] {
+      const char* e = getenv("DSGB10_WIDE_MOE_BM");
+      int v = e ? atoi(e) : 64;
+      return (v == 16 || v == 32) ? v : 64;
+    }();
     const bool ffn_bulk_p = (wide_ar() && R >= ar_bulk_min(0)) || ((size_t)R * kDim * 4 + (size_t)R * ops::kMixStride * 4 > ch.cap);
     const bool do_pipe = wide_sh() && wide_pipe >= 2 && R >= wide_pipe_min && ffn_bulk_p && wide_ar2() && dsk::moe_prefill_fuses(R);
     if (do_pipe) {
       dsk::MoePCfg mc;
       mc.phases = 1 | 4;
+      mc.tile_rows = wide_moe_bm;
       dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, st, mc);
       join(sb);
       static const bool bf16rs = !getenv("DSGB10_WIDE_BF16RS") || atoi(getenv("DSGB10_WIDE_BF16RS")) != 0;
@@ -1210,12 +1216,15 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
     if (wide_sh()) {  // bucketing + routed up, the shared expert's join, then down (+ combine)
       dsk::MoePCfg mc;
       mc.phases = 1 | 4;
+      mc.tile_rows = wide_moe_bm;
       dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, st, mc);
       join(sb);
       mc.phases = 8 | 16;
       dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, st, mc);
     } else {
-      dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, st);
+      dsk::MoePCfg mc;
+      mc.tile_rows = wide_moe_bm;
+      dsk::moe_prefill(yq, ys, R, ridx, rwts, kExperts, w.moe, moe_pws, ymoe, st, mc);
     }
   } else {
     dsk::MoeCfg mc{};
