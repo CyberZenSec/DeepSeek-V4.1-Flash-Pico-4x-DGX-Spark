@@ -9,12 +9,12 @@ use crate::encoding::{api_tool_name, encode_messages, Delta, EncodeOptions, Enco
 use crate::engine::{EngineClient, Event as EngineEvent};
 use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
 use crate::guard::{LoopGuard, StopMatcher, LINE_WINDOW_TOKENS};
-use crate::protocol::{DoneReason, Submit, FLAG_KEEP, FLAG_SEED};
+use crate::protocol::{DoneReason, Submit, FLAG_KEEP, FLAG_LOGPROBS, FLAG_SEED};
 use crate::pyjson::truthy;
 use crate::session::SessionTable;
 use crate::tokenizer::{StreamDecoder, Tokenizer};
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -128,8 +128,22 @@ impl App {
 
 pub fn router(app: Arc<App>) -> Router {
     let max_body = app.cfg.max_body_bytes;
-    let routes = Router::new().route("/health", get(health)).route("/v1/models", get(models)).route("/v1/chat/completions", post(chat));
+    let routes = Router::new()
+        .route("/health", get(health))
+        .route("/v1/models", get(models))
+        .route("/v1/models/{id}", get(model_by_id))
+        .route("/v1/chat/completions", post(chat))
+        .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed);
     body_limit(routes, max_body).with_state(app)
+}
+
+async fn not_found() -> Response {
+    error(StatusCode::NOT_FOUND, "invalid_request_error", "not found")
+}
+
+async fn method_not_allowed() -> Response {
+    error(StatusCode::METHOD_NOT_ALLOWED, "invalid_request_error", "method not allowed")
 }
 
 /// Bodies over `max` bytes are answered 413 before a handler runs.
@@ -246,15 +260,34 @@ async fn health(State(app): State<Arc<App>>) -> Response {
     }
 }
 
+fn model_object(app: &App) -> Value {
+    let max_len = app.engine.info().map(|i| i.max_context);
+    json!({
+        "id": app.cfg.model_name, "object": "model", "created": 0, "owned_by": "dsgb10",
+        "root": app.cfg.model_name, "max_model_len": max_len
+    })
+}
+
 async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     if let Err(r) = check_auth(&app, &headers) {
         return r;
     }
-    let max_len = app.engine.info().map(|i| i.max_context);
-    let body = json!({"object": "list", "data": [{
-        "id": app.cfg.model_name, "object": "model", "created": 0, "owned_by": "dsgb10",
-        "root": app.cfg.model_name, "max_model_len": max_len}]});
+    let body = json!({"object": "list", "data": [model_object(&app)]});
     (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
+}
+
+async fn model_by_id(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): Path<String>) -> Response {
+    if let Err(r) = check_auth(&app, &headers) {
+        return r;
+    }
+    if id != app.cfg.model_name {
+        let body = json!({"error": {
+            "message": format!("The model '{id}' does not exist"),
+            "type": "invalid_request_error", "param": "model", "code": "model_not_found"
+        }});
+        return (StatusCode::NOT_FOUND, [("content-type", "application/json")], body.to_string()).into_response();
+    }
+    (StatusCode::OK, [("content-type", "application/json")], model_object(&app).to_string()).into_response()
 }
 
 // ------------------------------------------------------------------ request → prompt
@@ -265,6 +298,10 @@ pub struct Prepared {
     pub mode: ThinkingMode,
     pub tools: bool,
     pub tool_prefill: ToolPrefill,
+    pub parallel_tool_calls: bool,
+    pub json_mode: bool,
+    pub logprobs: bool,
+    pub top_logprobs: u32,
     pub stream: bool,
     pub include_usage: bool,
     pub max_tokens: u32,
@@ -401,12 +438,39 @@ pub fn effort_budget(v: Option<&Value>, default: i64) -> Result<i64, String> {
     }
 }
 
+fn bool_opt(m: &Map<String, Value>, k: &str) -> Result<Option<bool>, String> {
+    match m.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("{k} must be a boolean")),
+    }
+}
+
 /// The tool payload the kit's SGLang renders: the function's name, description, parameters and
 /// strict, in that order, and only those the client sent.
 fn tool_payload(t: &Value) -> Result<Value, String> {
-    let f = t.get("function").and_then(Value::as_object).ok_or("each tool needs a function object")?;
-    if !f.get("name").map_or(false, Value::is_string) {
-        return Err("each tool function needs a name".into());
+    let obj = t.as_object().ok_or("each tool must be an object")?;
+    if obj.get("type").and_then(Value::as_str) != Some("function") {
+        return Err("each tool must have type 'function'".into());
+    }
+    let f = obj.get("function").and_then(Value::as_object).ok_or("each tool needs a function object")?;
+    if !f.get("name").and_then(Value::as_str).map_or(false, |s| !s.is_empty()) {
+        return Err("each tool function needs a non-empty string name".into());
+    }
+    if let Some(params) = f.get("parameters").filter(|v| !v.is_null()) {
+        if !params.is_object() {
+            return Err("tool function.parameters must be a JSON object".into());
+        }
+    }
+    if let Some(desc) = f.get("description").filter(|v| !v.is_null()) {
+        if !desc.is_string() {
+            return Err("tool function.description must be a string".into());
+        }
+    }
+    if let Some(strict) = f.get("strict").filter(|v| !v.is_null()) {
+        if !strict.is_boolean() {
+            return Err("tool function.strict must be a boolean".into());
+        }
     }
     let mut out = Map::new();
     for k in ["name", "description", "parameters", "strict"] {
@@ -452,9 +516,16 @@ fn convert_messages(msgs: &[Value], vision: bool) -> Result<Vec<Value>, String> 
         n.insert("role".into(), json!(role));
         let content = match o.get("content") {
             None | Some(Value::Null) => json!(""),
+            Some(Value::String(s)) => Value::String(s.clone()),
             Some(Value::Array(parts)) => {
-                for p in parts {
-                    match p.get("type").and_then(Value::as_str) {
+                for (j, p) in parts.iter().enumerate() {
+                    let po = p.as_object().ok_or(format!("messages[{i}].content[{j}] must be an object"))?;
+                    match po.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            if !po.get("text").map_or(false, Value::is_string) {
+                                return Err(format!("messages[{i}].content[{j}] of type 'text' requires a string 'text' field"));
+                            }
+                        }
                         Some("image_url" | "image") if vision => {}
                         Some("input_image" | "video_url" | "input_audio" | "audio_url") if vision => {
                             return Err("audio and video input are not supported; images go in image_url parts".into())
@@ -462,13 +533,41 @@ fn convert_messages(msgs: &[Value], vision: bool) -> Result<Vec<Value>, String> 
                         Some("image_url" | "image" | "input_image" | "video_url" | "input_audio" | "audio_url") => {
                             return Err("image, audio and video input are not supported".into())
                         }
-                        _ => {}
+                        Some(other) => return Err(format!("messages[{i}].content[{j}]: unsupported part type {other:?}")),
+                        None => return Err(format!("messages[{i}].content[{j}] must have a string 'type' field")),
                     }
                 }
                 Value::Array(parts.clone())
             }
-            Some(c) => c.clone(),
+            Some(_) => return Err(format!("messages[{i}].content must be a string, an array, or null")),
         };
+        if role == "tool" {
+            match o.get("tool_call_id").and_then(Value::as_str) {
+                Some(id) if !id.is_empty() => {}
+                _ => return Err(format!("messages[{i}]: tool message requires a non-empty string tool_call_id")),
+            }
+        }
+        if let Some(tcs) = o.get("tool_calls").filter(|v| !v.is_null()) {
+            let arr = tcs.as_array().ok_or(format!("messages[{i}].tool_calls must be an array"))?;
+            for (j, tc) in arr.iter().enumerate() {
+                let tco = tc.as_object().ok_or(format!("messages[{i}].tool_calls[{j}] must be an object"))?;
+                if !tco.get("id").and_then(Value::as_str).map_or(false, |s| !s.is_empty()) {
+                    return Err(format!("messages[{i}].tool_calls[{j}] requires a non-empty string id"));
+                }
+                if let Some(ty) = tco.get("type").filter(|v| !v.is_null()) {
+                    if ty.as_str() != Some("function") {
+                        return Err(format!("messages[{i}].tool_calls[{j}].type must be 'function'"));
+                    }
+                }
+                let f = tco.get("function").and_then(Value::as_object).ok_or(format!("messages[{i}].tool_calls[{j}] requires a function object"))?;
+                if !f.get("name").and_then(Value::as_str).map_or(false, |s| !s.is_empty()) {
+                    return Err(format!("messages[{i}].tool_calls[{j}].function requires a non-empty string name"));
+                }
+                if !f.get("arguments").map_or(false, Value::is_string) {
+                    return Err(format!("messages[{i}].tool_calls[{j}].function.arguments must be a string"));
+                }
+            }
+        }
         n.insert("content".into(), content);
         for k in ["name", "tool_calls", "tool_call_id", "reasoning_content"] {
             if let Some(v) = o.get(k) {
@@ -560,22 +659,31 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
             other => return Err(format!("invalid tool_choice {other:?}; expected 'auto', 'none', 'required', or a function object")),
         },
         Some(Value::Object(o)) => {
+            if let Some(ty) = o.get("type").filter(|v| !v.is_null()) {
+                if ty.as_str() != Some("function") {
+                    return Err("tool_choice object type must be 'function'".into());
+                }
+            }
             let name = o
                 .get("function")
                 .and_then(|f| f.get("name"))
                 .and_then(Value::as_str)
                 .or_else(|| o.get("name").and_then(Value::as_str))
-                .ok_or("tool_choice object must specify function.name")?;
+                .filter(|s| !s.is_empty())
+                .ok_or("tool_choice object must specify non-empty function.name")?;
             ToolChoice::Named(name.to_string())
         }
         Some(v) => return Err(format!("invalid tool_choice {v}")),
     };
+    let parallel_tool_calls = bool_opt(r, "parallel_tool_calls")?.unwrap_or(true);
     let mut tools: Vec<Value> = match r.get("tools") {
-        Some(Value::Array(ts)) if !ts.is_empty() && !matches!(tool_choice, ToolChoice::None) => {
-            ts.iter().map(tool_payload).collect::<Result<_, _>>()?
-        }
-        _ => Vec::new(),
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(ts)) => ts.iter().map(tool_payload).collect::<Result<_, _>>()?,
+        Some(_) => return Err("tools must be an array".into()),
     };
+    if matches!(tool_choice, ToolChoice::None) {
+        tools.clear();
+    }
     let mut forced_name: Option<String> = None;
     let mut force_required = false;
     match &tool_choice {
@@ -608,28 +716,38 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
         } else if force_required {
             append_system_note(&mut messages, "You MUST invoke at least one of the available tools to respond. Do not reply with plain text alone.");
         }
-        if r.get("parallel_tool_calls") == Some(&Value::Bool(false)) {
+        if !parallel_tool_calls {
             append_system_note(&mut messages, "Invoke at most ONE tool call in your response (do not invoke multiple tools in parallel).");
         }
     }
 
     // response_format ("text" | "json_object" | "json_schema")
+    let mut json_mode = false;
     if let Some(rf) = r.get("response_format").filter(|v| !v.is_null()) {
         let rf_obj = rf.as_object().ok_or("response_format must be an object")?;
         match rf_obj.get("type").and_then(Value::as_str) {
-            Some("text") | None => {}
+            Some("text") => {}
             Some("json_object") => {
+                json_mode = true;
                 ensure_system_msg(&mut messages);
                 messages[0].as_object_mut().unwrap().insert("response_format".into(), json!({"type": "object"}));
                 append_system_note(&mut messages, "Respond with a single raw valid JSON object only. Do not wrap in markdown code fences.");
             }
             Some("json_schema") => {
+                let js = rf_obj.get("json_schema").and_then(Value::as_object)
+                    .ok_or("response_format type 'json_schema' requires a json_schema object")?;
+                if !js.get("name").and_then(Value::as_str).map_or(false, |s| !s.is_empty()) {
+                    return Err("response_format.json_schema requires a non-empty string name".into());
+                }
+                let schema_obj = js.get("schema").filter(|v| v.is_object())
+                    .ok_or("response_format.json_schema requires a schema object")?;
+                json_mode = true;
                 ensure_system_msg(&mut messages);
-                let schema_val = rf_obj.get("json_schema").cloned().unwrap_or_else(|| rf.clone());
-                messages[0].as_object_mut().unwrap().insert("response_format".into(), schema_val);
+                messages[0].as_object_mut().unwrap().insert("response_format".into(), schema_obj.clone());
                 append_system_note(&mut messages, "Respond with raw valid JSON matching the schema only. Do not wrap in markdown code fences or add extra text.");
             }
             Some(other) => return Err(format!("unsupported response_format type {other:?}")),
+            None => return Err("response_format must specify a string 'type'".into()),
         }
     }
 
@@ -699,36 +817,83 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
             _ => return Err("max_tokens must be a positive integer".into()),
         },
     };
-    let fnum = |k: &str| r.get(k).filter(|v| !v.is_null()).map(|v| num_f64(v).ok_or(format!("{k} must be a number"))).transpose();
+    let fnum = |k: &str| r.get(k).filter(|v| !v.is_null()).map(|v| num_f64(v).filter(|x| x.is_finite()).ok_or(format!("{k} must be a finite number"))).transpose();
     let mut temperature = fnum("temperature")?.map_or(cfg.default_temperature, |t| t as f32);
     let mut top_p = fnum("top_p")?.map_or(cfg.default_top_p, |t| t as f32);
-    if !(0.0..=100.0).contains(&temperature) || !(0.0..=1.0).contains(&top_p) {
-        return Err("temperature must be >= 0 and top_p in [0, 1]".into());
+    if !(0.0..=2.0).contains(&temperature) || !(0.0..=1.0).contains(&top_p) {
+        return Err("temperature must be in [0, 2] and top_p in [0, 1]".into());
     }
     if top_p == 0.0 {
         temperature = 0.0;
         top_p = 1.0;
     }
-    let top_k = fnum("top_k")?.map_or(0, |k| if k > 0.0 { k as u32 } else { 0 });
+    if let Some(pp) = fnum("presence_penalty")? {
+        if !(-2.0..=2.0).contains(&pp) {
+            return Err("presence_penalty must be in [-2, 2]".into());
+        }
+    }
+    if let Some(fp) = fnum("frequency_penalty")? {
+        if !(-2.0..=2.0).contains(&fp) {
+            return Err("frequency_penalty must be in [-2, 2]".into());
+        }
+    }
+    let top_k = match r.get("top_k").filter(|v| !v.is_null()) {
+        None => 0u32,
+        Some(v) => match num_i64(v) {
+            Some(k) if k >= 0 => k as u32,
+            _ => return Err("top_k must be a non-negative integer".into()),
+        },
+    };
     let seed = r.get("seed").filter(|v| !v.is_null()).map(|v| num_i64(v).map(|s| s as u64).ok_or("seed must be an integer")).transpose()?;
     let stops = match r.get("stop") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::String(s)) => vec![s.clone()],
-        Some(Value::Array(a)) => a.iter().map(|s| s.as_str().map(str::to_string).ok_or("stop must be strings")).collect::<Result<_, _>>()?,
+        Some(Value::Array(a)) => {
+            if a.len() > 4 {
+                return Err("stop may contain at most 4 sequences".into());
+            }
+            a.iter().map(|s| s.as_str().map(str::to_string).ok_or("stop must be strings")).collect::<Result<_, _>>()?
+        }
         _ => return Err("stop must be a string or a list of strings".into()),
     };
     let stop_ids: Vec<u32> = match r.get("stop_token_ids") {
         Some(Value::Array(a)) => a.iter().filter_map(|v| num_i64(v).map(|x| x as u32)).collect(),
         _ => Vec::new(),
     };
-    let ignore_eos = truthy(r.get("ignore_eos"));
-    let stream = truthy(r.get("stream"));
-    let include_usage = truthy(r.get("stream_options").and_then(|s| s.get("include_usage")));
+    let ignore_eos = bool_opt(r, "ignore_eos")?.unwrap_or(false);
+    let stream = bool_opt(r, "stream")?.unwrap_or(false);
+    let include_usage = match r.get("stream_options") {
+        None | Some(Value::Null) => false,
+        Some(Value::Object(so)) => {
+            if !stream {
+                return Err("stream_options may only be set when stream is true".into());
+            }
+            bool_opt(so, "include_usage")?.unwrap_or(false)
+        }
+        Some(_) => return Err("stream_options must be an object".into()),
+    };
+    let logprobs = bool_opt(r, "logprobs")?.unwrap_or(false);
+    let top_logprobs = match r.get("top_logprobs").filter(|v| !v.is_null()) {
+        None => 0u32,
+        Some(v) => {
+            if !logprobs {
+                return Err("top_logprobs requires logprobs: true".into());
+            }
+            match num_i64(v) {
+                Some(k) if (0..=20).contains(&k) => k as u32,
+                _ => return Err("top_logprobs must be an integer between 0 and 20".into()),
+            }
+        }
+    };
     Ok(Prepared {
         prompt,
         mode,
         tools: !tools.is_empty(),
         tool_prefill,
+        parallel_tool_calls,
+        json_mode,
+        logprobs,
+        top_logprobs,
         stream,
         include_usage,
         max_tokens,
@@ -780,6 +945,105 @@ impl Usage {
     }
 }
 
+/// Strip optional outer markdown code fences (```json ... ```) when response_format requests raw JSON.
+fn strip_json_fences(s: &str) -> String {
+    let mut t = s.trim();
+    if let Some(rest) = t.strip_prefix("```") {
+        if let Some(nl) = rest.find('\n') {
+            t = rest[nl + 1..].trim_start();
+        } else {
+            t = rest.trim_start();
+        }
+        if let Some(body) = t.strip_suffix("```") {
+            t = body.trim_end();
+        }
+    }
+    t.to_string()
+}
+
+/// Incremental markdown fence stripper for streamed JSON mode: zero buffering once `{` or `[` starts,
+/// strips leading ```[lang]\n and trailing ``` when a model wraps JSON in markdown fences.
+struct JsonFenceFilter {
+    enabled: bool,
+    phase: u8,
+    saw_fence: bool,
+    buf: String,
+}
+
+impl JsonFenceFilter {
+    fn new(enabled: bool) -> Self {
+        JsonFenceFilter { enabled, phase: 0, saw_fence: false, buf: String::new() }
+    }
+
+    fn push(&mut self, s: &str) -> String {
+        if !self.enabled {
+            return s.to_string();
+        }
+        if self.phase == 0 {
+            self.buf.push_str(s);
+            let tr = self.buf.trim_start();
+            if tr.is_empty() {
+                return String::new();
+            }
+            if tr.starts_with("```") {
+                if let Some(nl) = tr.find('\n') {
+                    self.saw_fence = true;
+                    self.phase = 1;
+                    self.buf = tr[nl + 1..].to_string();
+                    return self.drain_tail();
+                }
+                if tr.len() > 24 {
+                    self.phase = 1;
+                    return std::mem::take(&mut self.buf);
+                }
+                return String::new();
+            }
+            if "```".starts_with(tr) {
+                return String::new();
+            }
+            self.phase = 1;
+            return std::mem::take(&mut self.buf);
+        }
+        if !self.saw_fence {
+            return s.to_string();
+        }
+        self.buf.push_str(s);
+        self.drain_tail()
+    }
+
+    fn drain_tail(&mut self) -> String {
+        const HOLD: usize = 8;
+        if self.buf.len() <= HOLD {
+            return String::new();
+        }
+        let mut cut = self.buf.len() - HOLD;
+        while cut > 0 && !self.buf.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let rest = self.buf.split_off(cut);
+        std::mem::replace(&mut self.buf, rest)
+    }
+
+    fn finish(&mut self) -> String {
+        if !self.enabled || self.buf.is_empty() {
+            return std::mem::take(&mut self.buf);
+        }
+        if self.phase == 0 {
+            let b = std::mem::take(&mut self.buf);
+            return strip_json_fences(&b);
+        }
+        if self.saw_fence {
+            let b = std::mem::take(&mut self.buf);
+            let mut t = b.trim_end();
+            if let Some(body) = t.strip_suffix("```") {
+                t = body.trim_end();
+            }
+            return t.to_string();
+        }
+        std::mem::take(&mut self.buf)
+    }
+}
+
 /// One request in flight on the engine: decodes, stops, guards and parses its token stream.
 struct Gen {
     app: Arc<App>,
@@ -794,6 +1058,8 @@ struct Gen {
     stopper: StopMatcher,
     parser: StreamParser,
     dec: StreamDecoder,
+    want_logprobs: bool,
+    n_top_logprobs: u32,
     /// every id the engine sent (the session holds these)
     ids: Vec<u32>,
     /// ids that count as output (up to a stop string, a loop or a stop id)
@@ -809,7 +1075,7 @@ struct Gen {
 impl Gen {
     /// Feed engine events until something can be sent. Returns the deltas and, at the end, the
     /// finish reason and usage.
-    async fn next(&mut self, out: &mut Vec<Delta>) -> Option<Result<(Finish, Usage), String>> {
+    async fn next(&mut self, out: &mut Vec<Delta>, out_lp: &mut Vec<Value>) -> Option<Result<(Finish, Usage), String>> {
         loop {
             let ev = match self.rx.recv().await {
                 Some(ev) => ev,
@@ -818,7 +1084,8 @@ impl Gen {
             match ev {
                 EngineEvent::Tokens(t) => {
                     self.first_token.get_or_insert_with(Instant::now);
-                    for &id in &t.ids {
+                    let k_top = self.n_top_logprobs as usize;
+                    for (idx, &id) in t.ids.iter().enumerate() {
                         self.ids.push(id);
                         if self.stopped.is_some() {
                             continue;
@@ -832,6 +1099,33 @@ impl Gen {
                             self.flush(out);
                             self.stopped = Some(Finish::Stop);
                             continue;
+                        }
+                        if self.want_logprobs {
+                            let lp = t.logprobs.as_ref().and_then(|v| v.get(idx).copied()).unwrap_or(0.0);
+                            let mut tops = Vec::new();
+                            if k_top > 0 {
+                                if let Some(top) = &t.top {
+                                    let base = idx * k_top;
+                                    for j in 0..k_top {
+                                        if let Some(&(tid, tlp)) = top.get(base + j) {
+                                            if tid != u32::MAX && (tid as usize) < self.app.tok.vocab_size() {
+                                                let ttb = self.app.tok.token_bytes(tid);
+                                                tops.push(json!({
+                                                    "token": String::from_utf8_lossy(ttb),
+                                                    "logprob": tlp,
+                                                    "bytes": ttb.to_vec()
+                                                }));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            out_lp.push(json!({
+                                "token": String::from_utf8_lossy(tb),
+                                "logprob": lp,
+                                "bytes": tb.to_vec(),
+                                "top_logprobs": tops
+                            }));
                         }
                         let mut text = String::new();
                         self.dec.push(&self.app.tok, id, &mut text);
@@ -855,7 +1149,7 @@ impl Gen {
                             }
                         }
                     }
-                    if !out.is_empty() {
+                    if !out.is_empty() || !out_lp.is_empty() {
                         return None;
                     }
                 }
@@ -1002,8 +1296,9 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         max_new_tokens: max_new,
         flags: FLAG_KEEP
             | if p.seed.is_some() { FLAG_SEED } else { 0 }
+            | if p.logprobs { FLAG_LOGPROBS } else { 0 }
             | if prediction.is_empty() { 0 } else { crate::protocol::FLAG_PREDICTION },
-        n_top_logprobs: 0,
+        n_top_logprobs: if p.logprobs { p.top_logprobs } else { 0 },
         prefix_hint: plan.reused as u32,
         stop_ids: stop_ids.clone(),
         prompt: plan.ids.clone(),
@@ -1031,6 +1326,8 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         stopper: StopMatcher::new(p.stops.clone()),
         parser: StreamParser::with_prefill(p.mode, p.tools, p.tool_prefill.clone()),
         dec: StreamDecoder::default(),
+        want_logprobs: p.logprobs,
+        n_top_logprobs: p.top_logprobs,
         ids: Vec::new(),
         kept: 0,
         gen_bytes: Vec::new(),
@@ -1086,8 +1383,10 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         top_p: p.top_p,
         top_k: p.top_k,
         max_new_tokens: max_new,
-        flags: crate::protocol::FLAG_IMAGES | if p.seed.is_some() { FLAG_SEED } else { 0 },
-        n_top_logprobs: 0,
+        flags: crate::protocol::FLAG_IMAGES
+            | if p.seed.is_some() { FLAG_SEED } else { 0 }
+            | if p.logprobs { FLAG_LOGPROBS } else { 0 },
+        n_top_logprobs: if p.logprobs { p.top_logprobs } else { 0 },
         prefix_hint: 0,
         stop_ids: stop_ids.clone(),
         prompt: ids.clone(),
@@ -1111,6 +1410,8 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         stopper: StopMatcher::new(p.stops.clone()),
         parser: StreamParser::with_prefill(p.mode, p.tools, p.tool_prefill.clone()),
         dec: StreamDecoder::default(),
+        want_logprobs: p.logprobs,
+        n_top_logprobs: p.top_logprobs,
         ids: Vec::new(),
         kept: 0,
         gen_bytes: Vec::new(),
@@ -1133,6 +1434,21 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
     // A request with inline images is megabytes: each copy is freed when its last reader is done,
     // rather than held until the answer ends. The body's bytes are not needed once parsed.
     drop(body);
+    let Some(obj) = req.as_object() else {
+        return bad_request("the request body must be a JSON object");
+    };
+    match obj.get("model") {
+        Some(Value::String(m)) if !m.is_empty() => {
+            if *m != app.cfg.model_name {
+                let body = json!({"error": {
+                    "message": format!("The model '{m}' does not exist"),
+                    "type": "invalid_request_error", "param": "model", "code": "model_not_found"
+                }});
+                return (StatusCode::NOT_FOUND, [("content-type", "application/json")], body.to_string()).into_response();
+            }
+        }
+        _ => return bad_request("model must be a non-empty string"),
+    }
     if let Err(e) = crate::video::expand(&mut req, app.cfg.vision_addr.as_deref()).await {
         return if e.starts_with("cannot read") { bad_request(e) } else { error(StatusCode::SERVICE_UNAVAILABLE, "server_error", e) };
     }
@@ -1172,15 +1488,21 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
     let created = now_secs();
     let model = app.cfg.model_name.clone();
     // non-streaming
-    let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), Vec::new());
+    let (mut reasoning, mut content, mut calls, mut lp_all) = (String::new(), String::new(), Vec::new(), Vec::new());
     let mut out = Vec::new();
+    let mut out_lp = Vec::new();
     let (finish, usage) = loop {
-        let end = gen.next(&mut out).await;
+        let end = gen.next(&mut out, &mut out_lp).await;
+        lp_all.append(&mut out_lp);
         for d in out.drain(..) {
             match d {
                 Delta::Reasoning(s) => reasoning.push_str(&s),
                 Delta::Content(s) => content.push_str(&s),
-                Delta::ToolCall(_, name, args) => calls.push(tool_call_json(app.cfg.encoding, None, app.random_hex(24), &name, args)),
+                Delta::ToolCall(_, name, args) => {
+                    if p.parallel_tool_calls || calls.is_empty() {
+                        calls.push(tool_call_json(app.cfg.encoding, None, app.random_hex(24), &name, args));
+                    }
+                }
             }
         }
         match end {
@@ -1189,6 +1511,9 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
             Some(Err(e)) => return error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e),
         }
     };
+    if p.json_mode && !content.is_empty() {
+        content = strip_json_fences(&content);
+    }
     let mut message = json!({"role": "assistant",
         "content": if content.is_empty() && !calls.is_empty() { Value::Null } else { json!(content) }});
     if p.mode == ThinkingMode::Thinking {
@@ -1197,8 +1522,9 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
     if !calls.is_empty() {
         message["tool_calls"] = Value::Array(calls);
     }
+    let logprobs_val = if p.logprobs { json!({"content": lp_all}) } else { Value::Null };
     let body = json!({"id": id, "object": "chat.completion", "created": created, "model": model,
-        "choices": [{"index": 0, "message": message, "logprobs": null, "finish_reason": finish.as_str()}],
+        "choices": [{"index": 0, "message": message, "logprobs": logprobs_val, "finish_reason": finish.as_str()}],
         "usage": usage.json()});
     (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
 }
@@ -1251,33 +1577,64 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
         let id = format!("chatcmpl-{}", app.random_hex(24));
         let created = now_secs();
         let model = app.cfg.model_name.clone();
-        let chunk = |delta: Value, finish: Option<&str>| {
+        let chunk = |delta: Value, lp: Value, finish: Option<&str>| {
             json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
-                   "choices": [{"index": 0, "delta": delta, "logprobs": null, "finish_reason": finish}]})
+                   "choices": [{"index": 0, "delta": delta, "logprobs": lp, "finish_reason": finish}]})
         };
         let send = |v: Value| tx.send(Event::default().data(v.to_string()));
-        if send(chunk(json!({"role": "assistant", "content": ""}), None)).await.is_err() {
+        if send(chunk(json!({"role": "assistant", "content": ""}), Value::Null, None)).await.is_err() {
             return;
         }
         let mut out = Vec::new();
+        let mut out_lp = Vec::new();
+        let mut jfilter = JsonFenceFilter::new(p.json_mode);
+        let mut emitted_calls = 0usize;
         loop {
-            let end = gen.next(&mut out).await;
+            let end = gen.next(&mut out, &mut out_lp).await;
+            let mut step_lp = if p.logprobs && !out_lp.is_empty() {
+                Some(json!({"content": std::mem::take(&mut out_lp)}))
+            } else {
+                out_lp.clear();
+                None
+            };
             for d in out.drain(..) {
                 let delta = match d {
                     Delta::Reasoning(s) => json!({"reasoning_content": s}),
-                    Delta::Content(s) => json!({"content": s}),
+                    Delta::Content(s) => {
+                        let clean = jfilter.push(&s);
+                        if clean.is_empty() {
+                            continue;
+                        }
+                        json!({"content": clean})
+                    }
                     Delta::ToolCall(i, name, args) => {
+                        if !p.parallel_tool_calls && emitted_calls >= 1 {
+                            continue;
+                        }
+                        emitted_calls += 1;
                         json!({"tool_calls": [tool_call_json(app.cfg.encoding, Some(i), app.random_hex(24), &name, args)]})
                     }
                 };
-                if send(chunk(delta, None)).await.is_err() {
+                let lp = step_lp.take().unwrap_or(Value::Null);
+                if send(chunk(delta, lp, None)).await.is_err() {
                     return; // client gone; dropping gen cancels the request
+                }
+            }
+            if let Some(lp) = step_lp.take() {
+                if send(chunk(json!({}), lp, None)).await.is_err() {
+                    return;
                 }
             }
             match end {
                 None => continue,
                 Some(Ok((finish, usage))) => {
-                    let _ = send(chunk(json!({}), Some(finish.as_str()))).await;
+                    let tail = jfilter.finish();
+                    if !tail.is_empty() {
+                        if send(chunk(json!({"content": tail}), Value::Null, None)).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = send(chunk(json!({}), Value::Null, Some(finish.as_str()))).await;
                     if p.include_usage {
                         let _ = send(json!({"id": id, "object": "chat.completion.chunk", "created": created,
                                             "model": model, "choices": [], "usage": usage.json()}))
@@ -1941,5 +2298,50 @@ pub(crate) mod tests {
         })).unwrap();
         assert!(p.prompt.contains("## Response Format:"));
         assert!(p.prompt.contains("\"properties\""));
+        assert!(p.json_mode);
+    }
+
+    #[test]
+    fn wave11_strict_validation_and_json_filter() {
+        let c = cfg();
+        let ok_msg = json!([{"role": "user", "content": "hi"}]);
+        // Bad parameters rejected
+        assert!(prepare(&c, &json!({"messages": ok_msg, "temperature": 2.5})).is_err());
+        assert!(prepare(&c, &json!({"messages": ok_msg, "top_k": -1})).is_err());
+        assert!(prepare(&c, &json!({"messages": ok_msg, "presence_penalty": 2.1})).is_err());
+        assert!(prepare(&c, &json!({"messages": ok_msg, "frequency_penalty": -2.1})).is_err());
+        assert!(prepare(&c, &json!({"messages": ok_msg, "stream": "true"})).is_err());
+        assert!(prepare(&c, &json!({"messages": ok_msg, "stream": false, "stream_options": {"include_usage": true}})).is_err());
+        assert!(prepare(&c, &json!({"messages": ok_msg, "top_logprobs": 3})).is_err());
+        assert!(prepare(&c, &json!({"messages": ok_msg, "logprobs": true, "top_logprobs": 25})).is_err());
+        assert!(prepare(&c, &json!({"messages": ok_msg, "stop": ["a","b","c","d","e"]})).is_err());
+        assert!(prepare(&c, &json!({"messages": ok_msg, "tools": "bad", "tool_choice": "none"})).is_err());
+        assert!(prepare(&c, &json!({"messages": ok_msg, "parallel_tool_calls": "no"})).is_err());
+        assert!(prepare(&c, &json!({"messages": ok_msg, "response_format": {"type": "json_schema"}})).is_err());
+        assert!(prepare(&c, &json!({"messages": [{"role": "user", "content": 123}]})).is_err());
+        assert!(prepare(&c, &json!({"messages": [{"role": "user", "content": "hi"}, {"role": "tool", "content": "x"}]})).is_err());
+
+        // Valid logprobs + parallel_tool_calls
+        let p = prepare(&c, &json!({"messages": ok_msg, "logprobs": true, "top_logprobs": 5, "parallel_tool_calls": false})).unwrap();
+        assert!(p.logprobs && p.top_logprobs == 5 && !p.parallel_tool_calls);
+
+        // Non-stream and stream JSON fence stripping
+        assert_eq!(strip_json_fences("```json\n{\"a\": 1}\n```"), "{\"a\": 1}");
+        assert_eq!(strip_json_fences("{\"a\": \"```\"}"), "{\"a\": \"```\"}");
+        let mut jf = JsonFenceFilter::new(true);
+        let mut acc = String::new();
+        for tok in ["``", "`json", "\n{\"k\":", " 42}\n", "```"] {
+            acc.push_str(&jf.push(tok));
+        }
+        acc.push_str(&jf.finish());
+        assert_eq!(acc, "{\"k\": 42}");
+
+        let mut jf2 = JsonFenceFilter::new(true);
+        let mut acc2 = String::new();
+        for tok in ["{\"k\":", " \"```\"}" ] {
+            acc2.push_str(&jf2.push(tok));
+        }
+        acc2.push_str(&jf2.finish());
+        assert_eq!(acc2, "{\"k\": \"```\"}");
     }
 }
