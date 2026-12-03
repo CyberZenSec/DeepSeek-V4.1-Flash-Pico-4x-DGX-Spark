@@ -302,8 +302,9 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
     std::printf("model: rank 0: DSGB10_WIDE_FP4=%d (wqb=%d wob=%d gate=%d sh=%d woa4=%d)\n", wide_fp4,
                 (wide_fp4 & 1) != 0, (wide_fp4 & 2) != 0, (wide_fp4 & 4) != 0, (wide_fp4 & 8) != 0,
                 (wide_fp4 & 16) != 0);
-  if ((dec_fp4 & 4) || (wide_fp4 & (2 | 16))) {
-    const size_t o8r = (wide_fp4 & (2 | 16)) ? (size_t)R : (size_t)kDecodeRows;
+  const bool wide_woa_fp8_init = getenv("DSGB10_WIDE_WOA_FP8") && atoi(getenv("DSGB10_WIDE_WOA_FP8")) != 0;
+  if ((dec_fp4 & 4) || (wide_fp4 & (2 | 16)) || wide_woa_fp8_init) {
+    const size_t o8r = ((wide_fp4 & (2 | 16)) || wide_woa_fp8_init) ? (size_t)R : (size_t)kDecodeRows;
     o8q = dalloc<uint8_t>(o8r * kQ);
     o8s = dalloc<uint8_t>(o8r * (kQ / 32));
   }
@@ -916,7 +917,8 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   const int attn_sp = (R > kDecodeRows && wide_sp > 0)
                           ? (R >= 48 ? 1 : std::max(1, std::min(sp_max, (96 + R - 1) / R)))
                           : sp_max;
-  const bool fuse_o8 = (wide && !(wx & 2) && !(wide_fp4 & 16) && (wide_fp4 & 2) && w.wob_4) ||
+  static const bool wide_woa_fp8 = getenv("DSGB10_WIDE_WOA_FP8") && atoi(getenv("DSGB10_WIDE_WOA_FP8")) != 0;
+  const bool fuse_o8 = (wide && !(wx & 2) && !(wide_fp4 & 16) && (((wide_fp4 & 2) && w.wob_4) || wide_woa_fp8)) ||
                        (!wide && !(lx & 2) && R <= kDecodeRows && w.woa_4);
   attn::sparse_attn(U(q), pos_d, attn::WinBounds{}, R, tab, win, ckv, tk, kmax, w.sink,
                     fuse_o8 ? nullptr : U(o), attn_sp, attn::AttnScratch{po, pml, kMaxSplits}, st, true,
@@ -929,6 +931,7 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
     int v = e ? atoi(e) : 0;
     return (v == 2 || v == 4) ? v : 0;
   }();
+  static const int attn_pipe_min = getenv("DSGB10_WIDE_ATTN_PIPE_MIN") ? atoi(getenv("DSGB10_WIDE_ATTN_PIPE_MIN")) : 64;
   static const int pipe_blocks = [] {
     const char* e = getenv("DSGB10_WIDE_PIPE_BLOCKS");
     int b = e ? atoi(e) : 12;
@@ -976,9 +979,30 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
       dsk::gemm_mxf4_k64_p(oq, os, R, w.wob_4, w.sob_4, kDim, kOPart, part, st);
     }
   } else if (wide) {
-    dsk::gemm_woa_p(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, oq, os, st);
-    const dsk::Fp8Seg bseg{w.wob, w.sob, part, kDim};
-    dsk::gemm_fp8_p(oq, os, R, &bseg, 1, kOPart, st);
+    if (wide_woa_fp8) {
+      if (!fuse_o8) dsk::act_quant(o, R, kQ, o8q, o8s, st);
+      dsk::gemm_woa_fp8_p(o8q, o8s, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, oq, os, st, false);
+    } else {
+      dsk::gemm_woa_p(o, R, w.woa, w.soa, kOPart, kWoaK, kOGroupRows, nullptr, oq, os, st);
+    }
+    if (attn_pipe >= 2 && attn_bulk && R >= attn_pipe_min) {
+      const int scols = kDim / attn_pipe;
+      for (int c = 0; c < attn_pipe; ++c) {
+        const int col0 = c * scols;
+        bf16* pbuf = part + (size_t)c * R * scols;
+        const dsk::Fp8Seg bseg{w.wob + (size_t)col0 * kOPart,
+                               w.sob + (size_t)(col0 / 32) * (kOPart / 32), pbuf, scols};
+        dsk::gemm_fp8_p(oq, os, R, &bseg, 1, kOPart, st);
+        CUDA_CHECK(cudaEventRecord(ev_pipe[c], st));
+        CUDA_CHECK(cudaStreamWaitEvent(sa, ev_pipe[c], 0));
+        ops::allreduce_bulk_hc_strip(ch, pbuf, false, true, R, col0, scols, scols, x, a_post, a_comb, a_pre, mid, yraw,
+                                     dumps ? sub : nullptr, pipe_blocks, sa);
+      }
+      attn_ar_done = true;
+    } else {
+      const dsk::Fp8Seg bseg{w.wob, w.sob, part, kDim};
+      dsk::gemm_fp8_p(oq, os, R, &bseg, 1, kOPart, st);
+    }
   } else {
     if (R <= kDecodeRows && w.woa_4) {
       if (!fuse_o8) dsk::act_quant(o, R, kQ, o8q, o8s, st);
