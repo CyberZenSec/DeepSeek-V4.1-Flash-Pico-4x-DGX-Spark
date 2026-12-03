@@ -53,7 +53,13 @@ __device__ __forceinline__ uint64_t mix64(uint64_t x) {
   x ^= x >> 32;
   return x;
 }
-__device__ __forceinline__ float unit(uint64_t h) { return ((float)(h >> 40) + 0.5f) * (1.0f / 16777216.0f); }
+// Strict open (0, 1) uniform in IEEE-754 float32 (23-bit mantissa: 8388607.0f + 0.5f is exact, never rounds to 1.0f).
+__device__ __forceinline__ float unit(uint64_t h) { return ((float)(h >> 41) + 0.5f) * (1.0f / 8388608.0f); }
+// Exact finite Gumbel(0,1) noise using -log(-log1p(-v)) with 32-bit upper-tail resolution (never +inf / -inf / NaN).
+__device__ __forceinline__ float gumbel_noise(uint64_t h) {
+  const float v = fminf(((float)(h >> 32) + 0.5f) * (1.0f / 4294967296.0f), 0.99999994f);
+  return -logf(-log1pf(-v));
+}
 
 __device__ __forceinline__ bool better(float a, int ia, float b, int ib) { return a > b || (a == b && ia < ib); }
 
@@ -188,7 +194,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
         z += expf((e[c] - m) * invT);
         if (!greedy) {
           const int id = vocab0 + 4 * i + c;
-          const float g = e[c] * invT - logf(-logf(unit(mix64(base + (uint64_t)id * 0xD1B54A32D192ED03ull))));
+          const float g = e[c] * invT + gumbel_noise(mix64(base + (uint64_t)id * 0xD1B54A32D192ED03ull));
           if (g > gv) gv = g, gi = id, gl = e[c];
         }
       }
@@ -371,7 +377,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
           float bg = -INFINITY;
           int bid = INT_MAX;
           for (int i = 0; i < keep; ++i) {
-            const float g = uv[i] * invT - logf(-logf(unit(mix64(base + (uint64_t)ui[i] * 0xD1B54A32D192ED03ull))));
+            const float g = uv[i] * invT + gumbel_noise(mix64(base + (uint64_t)ui[i] * 0xD1B54A32D192ED03ull));
             if (better(g, ui[i], bg, bid)) bg = g, bid = ui[i], pick = i;
           }
         } else {

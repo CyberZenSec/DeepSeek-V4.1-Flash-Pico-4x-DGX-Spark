@@ -47,6 +47,12 @@ pub struct ServerConfig {
     pub default_thinking: bool,
     pub default_temperature: f32,
     pub default_top_p: f32,
+    /// Optional cap on reasoning tokens before answer reserve triggers (`--thinking-budget`, 0 = use request max_tokens).
+    pub thinking_budget: u32,
+    /// Optional KV-cached answer token reserve injected via `\n</think>\n` if Phase 1 hits Length inside `<think>` (`--thinking-reserve`, 0 = off).
+    pub thinking_reserve: u32,
+    /// Minimum request `max_tokens` for thinking reserve to activate (`--thinking-reserve-min`, default 2048; keeps short API tests strict).
+    pub thinking_reserve_min: u32,
     pub loop_guard: Option<LoopGuard>,
     pub tokenize_threads: usize,
     /// Write each request, its prompt and its ids here, and at its end the output's ids (debugging and
@@ -1162,6 +1168,15 @@ struct Gen {
     dec: StreamDecoder,
     want_logprobs: bool,
     n_top_logprobs: u32,
+    /// Remaining answer-reserve token budget for Phase-2 `</think>` wrap-up (0 = disabled or already used)
+    reserve_left: u32,
+    ctx_limit: usize,
+    cont_temperature: f32,
+    cont_top_p: f32,
+    cont_top_k: u32,
+    cont_seed: Option<u64>,
+    cont_flags: u32,
+    cached_phase1: Option<u32>,
     /// every id the engine sent (the session holds these)
     ids: Vec<u32>,
     /// ids that count as output (up to a stop string, a loop or a stop id)
@@ -1262,6 +1277,115 @@ impl Gen {
                         self.app.engine.release(self.session_id);
                         return Some(Err(if d.error.is_empty() { "engine error".into() } else { d.error }));
                     }
+                    // Wave 12: Seamless KV-cached thinking-budget wrap-up & answer reserve.
+                    // Case A (still inside `<think>`): inject a concise budget-wrap cue + `</think>\n`
+                    //   so the model immediately stops deriving and emits its final answer cleanly.
+                    // Case B (already exited `</think>` naturally late in Phase 1, e.g. at tok 7900/8192):
+                    //   grant the remaining answer-reserve tokens on the exact same live KV session so the
+                    //   visible answer is never chopped mid-code/mid-JSON.
+                    if d.reason == DoneReason::Length
+                        && self.stopped.is_none()
+                        && self.parser_was_thinking()
+                        && self.reserve_left > 0
+                        && self.img_sigs.is_empty()
+                    {
+                        if let Some(te_id) = self.app.think_end_id {
+                            let reserve = self.reserve_left;
+                            self.reserve_left = 0;
+                            self.cached_phase1.get_or_insert(d.cached_tokens);
+                            let in_reas = self.parser.in_reasoning();
+                            let answer_so_far: u32 = if in_reas {
+                                0
+                            } else {
+                                self.ids
+                                    .iter()
+                                    .position(|&x| x == te_id)
+                                    .map_or(0, |p| self.ids.len().saturating_sub(p + 1) as u32)
+                            };
+                            let extra_budget = reserve.saturating_sub(answer_so_far);
+                            if extra_budget > 0 {
+                                let mut rest = String::new();
+                                self.dec.finish(&mut rest);
+                                if !rest.is_empty() {
+                                    let (pass, _hit) = self.stopper.push(&rest);
+                                    self.parser.push(&pass, out);
+                                }
+                                let wrap_text = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n";
+                                let wrap_ids: Vec<u32> = if in_reas {
+                                    let pre_ids = self.app.tok.encode(
+                                        "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n",
+                                    );
+                                    let nl_ids = self.app.tok.encode("\n");
+                                    let mut v = Vec::with_capacity(pre_ids.len() + 1 + nl_ids.len());
+                                    v.extend_from_slice(&pre_ids);
+                                    v.push(te_id);
+                                    v.extend_from_slice(&nl_ids);
+                                    v
+                                } else {
+                                    Vec::new()
+                                };
+                                let prefix_len = self.prompt_ids.len() + self.ids.len();
+                                let total_len = prefix_len + wrap_ids.len();
+                                if total_len < self.ctx_limit {
+                                    let mut full_prompt = Vec::with_capacity(total_len);
+                                    full_prompt.extend_from_slice(&self.prompt_ids);
+                                    full_prompt.extend_from_slice(&self.ids);
+                                    full_prompt.extend_from_slice(&wrap_ids);
+                                    for &wid in &wrap_ids {
+                                        self.ids.push(wid);
+                                        let tb = self.app.tok.token_bytes(wid);
+                                        self.gen_bytes.extend_from_slice(tb);
+                                        self.gen_ends.push(self.gen_bytes.len());
+                                    }
+                                    self.kept = self.ids.len();
+                                    if in_reas {
+                                        self.parser.push(wrap_text, out);
+                                    }
+                                    let phase2_max = (extra_budget as usize).min(self.ctx_limit - total_len) as u32;
+                                    let submit2 = Submit {
+                                        req_id: 0,
+                                        session_id: self.session_id,
+                                        base_session_id: 0,
+                                        seed: self.cont_seed.map_or(0, |s| s.wrapping_add(1)),
+                                        temperature: self.cont_temperature,
+                                        top_p: self.cont_top_p,
+                                        top_k: self.cont_top_k,
+                                        max_new_tokens: phase2_max,
+                                        flags: self.cont_flags,
+                                        n_top_logprobs: if self.want_logprobs { self.n_top_logprobs } else { 0 },
+                                        prefix_hint: prefix_len as u32,
+                                        stop_ids: self.stop_ids.clone(),
+                                        prompt: full_prompt,
+                                        images: None,
+                                        prediction: Vec::new(),
+                                    };
+                                    match self.app.engine.submit(submit2) {
+                                        Ok((req_id2, rx2)) => {
+                                            eprintln!(
+                                                "req {} -> {} session {}: thinking reserve {} (+{} answer tok after {} tok)",
+                                                self.req_id,
+                                                req_id2,
+                                                self.session_id,
+                                                if in_reas { "wrap-up" } else { "answer-cont" },
+                                                phase2_max,
+                                                self.kept
+                                            );
+                                            self.req_id = req_id2;
+                                            self.rx = rx2;
+                                            self.done = false;
+                                            if !out.is_empty() {
+                                                return None;
+                                            }
+                                            continue;
+                                        }
+                                        Err(e) => {
+                                            eprintln!("req {} session {}: thinking reserve submit failed ({e}); returning Phase 1", self.req_id, self.session_id);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if self.stopped.is_none() {
                         self.flush(out);
                     }
@@ -1286,7 +1410,12 @@ impl Gen {
                     } else {
                         self.app.sessions.lock().unwrap().finish_images(self.session_id, &self.prompt_ids, &self.img_sigs, &self.ids);
                     }
-                    let usage = Usage { prompt: self.prompt_ids.len(), cached: d.cached_tokens, completion: self.kept, reasoning };
+                    let usage = Usage {
+                        prompt: self.prompt_ids.len(),
+                        cached: self.cached_phase1.unwrap_or(d.cached_tokens),
+                        completion: self.kept,
+                        reasoning,
+                    };
                     let total = self.t0.elapsed().as_secs_f64();
                     let ttft = self.first_token.map_or(total, |t| (t - self.t0).as_secs_f64());
                     if let Some(dir) = &self.app.cfg.dump_dir {
@@ -1390,11 +1519,24 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
             format!("the prompt is {} tokens; the context window is {ctx}", plan.ids.len()),
         ));
     }
-    let max_new = (p.max_tokens as usize).min(ctx - plan.ids.len()) as u32;
+    let use_reserve = p.mode == ThinkingMode::Thinking
+        && app.cfg.thinking_reserve > 0
+        && p.max_tokens >= app.cfg.thinking_reserve_min;
+    let phase1_cap = if use_reserve && app.cfg.thinking_budget > 0 {
+        p.max_tokens.min(app.cfg.thinking_budget)
+    } else {
+        p.max_tokens
+    };
+    let max_new = (phase1_cap as usize).min(ctx - plan.ids.len()) as u32;
+    let reserve_left = if use_reserve { app.cfg.thinking_reserve.min(p.max_tokens) } else { 0 };
     let mut stop_ids = p.stop_ids.clone();
     if !p.ignore_eos {
         stop_ids.push(info.eos_id);
     }
+    let base_flags = FLAG_KEEP
+        | if p.seed.is_some() { FLAG_SEED } else { 0 }
+        | if p.logprobs { FLAG_LOGPROBS } else { 0 }
+        | if p.json_mode { crate::protocol::FLAG_EXACT } else { 0 };
     let submit = Submit {
         req_id: 0,
         session_id: plan.session_id,
@@ -1404,11 +1546,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         top_p: p.top_p,
         top_k: p.top_k,
         max_new_tokens: max_new,
-        flags: FLAG_KEEP
-            | if p.seed.is_some() { FLAG_SEED } else { 0 }
-            | if p.logprobs { FLAG_LOGPROBS } else { 0 }
-            | if prediction.is_empty() { 0 } else { crate::protocol::FLAG_PREDICTION }
-            | if p.json_mode { crate::protocol::FLAG_EXACT } else { 0 },
+        flags: base_flags | if prediction.is_empty() { 0 } else { crate::protocol::FLAG_PREDICTION },
         n_top_logprobs: if p.logprobs { p.top_logprobs } else { 0 },
         prefix_hint: plan.reused as u32,
         stop_ids: stop_ids.clone(),
@@ -1440,6 +1578,14 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         dec: StreamDecoder::default(),
         want_logprobs: p.logprobs,
         n_top_logprobs: p.top_logprobs,
+        reserve_left,
+        ctx_limit: ctx,
+        cont_temperature: p.temperature,
+        cont_top_p: p.top_p,
+        cont_top_k: p.top_k,
+        cont_seed: p.seed,
+        cont_flags: base_flags,
+        cached_phase1: None,
         ids: Vec::new(),
         kept: 0,
         gen_bytes: Vec::new(),
@@ -1640,6 +1786,14 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         dec: StreamDecoder::default(),
         want_logprobs: p.logprobs,
         n_top_logprobs: p.top_logprobs,
+        reserve_left: 0,
+        ctx_limit: ctx,
+        cont_temperature: p.temperature,
+        cont_top_p: p.top_p,
+        cont_top_k: p.top_k,
+        cont_seed: p.seed,
+        cont_flags: FLAG_KEEP,
+        cached_phase1: None,
         ids: Vec::new(),
         kept: 0,
         gen_bytes: Vec::new(),
@@ -1899,6 +2053,9 @@ pub(crate) mod tests {
             default_thinking: false,
             default_temperature: 1.0,
             default_top_p: 0.95,
+            thinking_budget: 0,
+            thinking_reserve: 0,
+            thinking_reserve_min: 2048,
             loop_guard: None,
             tokenize_threads: 1,
             dump_dir: None,
