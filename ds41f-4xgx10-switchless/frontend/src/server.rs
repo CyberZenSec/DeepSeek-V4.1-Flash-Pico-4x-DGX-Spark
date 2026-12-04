@@ -31,6 +31,8 @@ use tokio::sync::mpsc;
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     pub model_name: String,
+    /// Advertise `<model_name>-loop` (opt-in R5-A@300 d=2 looping; default model stays d=1).
+    pub loop_alias: bool,
     pub api_key: Option<String>,
     /// Default and cap for max_tokens (the kit's DSV41_MAX_NEW_TOKENS).
     pub max_tokens_cap: u32,
@@ -366,10 +368,10 @@ async fn health(State(app): State<Arc<App>>) -> Response {
     }
 }
 
-fn model_object(app: &App) -> Value {
+fn model_object_named(app: &App, id: &str) -> Value {
     let max_len = app.engine.info().map(|i| i.max_context);
     json!({
-        "id": app.cfg.model_name, "object": "model", "created": 0, "owned_by": "dsgb10",
+        "id": id, "object": "model", "created": 0, "owned_by": "dsgb10",
         "root": app.cfg.model_name, "max_model_len": max_len
     })
 }
@@ -378,7 +380,12 @@ async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
     if let Err(r) = check_auth(&app, &headers) {
         return r;
     }
-    let body = json!({"object": "list", "data": [model_object(&app)]});
+    let mut data = vec![model_object_named(&app, &app.cfg.model_name)];
+    if app.cfg.loop_alias {
+        let lid = format!("{}-loop", app.cfg.model_name);
+        data.push(model_object_named(&app, &lid));
+    }
+    let body = json!({"object": "list", "data": data});
     (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
 }
 
@@ -386,14 +393,15 @@ async fn model_by_id(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): 
     if let Err(r) = check_auth(&app, &headers) {
         return r;
     }
-    if id != app.cfg.model_name {
+    let lid = format!("{}-loop", app.cfg.model_name);
+    if id != app.cfg.model_name && !(app.cfg.loop_alias && id == lid) {
         let body = json!({"error": {
             "message": format!("The model '{id}' does not exist"),
             "type": "invalid_request_error", "param": "model", "code": "model_not_found"
         }});
         return (StatusCode::NOT_FOUND, [("content-type", "application/json")], body.to_string()).into_response();
     }
-    (StatusCode::OK, [("content-type", "application/json")], model_object(&app).to_string()).into_response()
+    (StatusCode::OK, [("content-type", "application/json")], model_object_named(&app, &id).to_string()).into_response()
 }
 
 // ------------------------------------------------------------------ request → prompt
@@ -406,6 +414,8 @@ pub struct Prepared {
     pub tool_prefill: ToolPrefill,
     pub parallel_tool_calls: bool,
     pub json_mode: bool,
+    pub loop_mode: bool,
+    pub requested_model: String,
     pub logprobs: bool,
     pub top_logprobs: u32,
     pub stream: bool,
@@ -991,6 +1001,19 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
             }
         }
     };
+    let mut loop_mode = false;
+    let requested_model = r.get("model").and_then(Value::as_str).unwrap_or(&cfg.model_name).to_string();
+    if cfg.loop_alias && requested_model == format!("{}-loop", cfg.model_name) {
+        loop_mode = true;
+    }
+    let ld_val = r.get("loop_depth").or_else(|| ctk.and_then(|c| c.get("loop_depth")));
+    if let Some(v) = ld_val {
+        match num_i64(v) {
+            Some(1) => loop_mode = false,
+            Some(2) => loop_mode = true,
+            _ => return Err("loop_depth must be 1 or 2".into()),
+        }
+    }
     Ok(Prepared {
         prompt,
         mode,
@@ -998,6 +1021,8 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
         tool_prefill,
         parallel_tool_calls,
         json_mode,
+        loop_mode,
+        requested_model,
         logprobs,
         top_logprobs,
         stream,
@@ -1176,6 +1201,7 @@ struct Gen {
     cont_top_k: u32,
     cont_seed: Option<u64>,
     cont_flags: u32,
+    loop_mode: bool,
     cached_phase1: Option<u32>,
     /// every id the engine sent (the session holds these)
     ids: Vec<u32>,
@@ -1405,7 +1431,10 @@ impl Gen {
                         Some(te) if self.parser_was_thinking() => kept.iter().position(|&x| x == te).unwrap_or(kept.len()),
                         _ => 0,
                     };
-                    if self.img_sigs.is_empty() {
+                    if self.loop_mode {
+                        self.app.sessions.lock().unwrap().abandon(self.session_id);
+                        self.app.engine.release(self.session_id);
+                    } else if self.img_sigs.is_empty() {
                         self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids, &self.app.tok);
                     } else {
                         self.app.sessions.lock().unwrap().finish_images(self.session_id, &self.prompt_ids, &self.img_sigs, &self.ids);
@@ -1466,7 +1495,10 @@ impl Drop for Gen {
             // The client went away mid-request. A cancelled session keeps what it processed, of
             // which what we received is a prefix: still good for the conversation's next turn.
             self.app.engine.cancel(self.req_id);
-            if self.img_sigs.is_empty() {
+            if self.loop_mode {
+                self.app.sessions.lock().unwrap().abandon(self.session_id);
+                self.app.engine.release(self.session_id);
+            } else if self.img_sigs.is_empty() {
                 self.app.sessions.lock().unwrap().finish(self.session_id, &self.prompt_text, &self.prompt_ids, &self.ids, &self.app.tok);
             } else {
                 self.app.sessions.lock().unwrap().finish_images(self.session_id, &self.prompt_ids, &self.img_sigs, &self.ids);
@@ -1487,6 +1519,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         let app2 = app.clone();
         let text = p.prompt.clone();
         let parts = p.prediction.clone();
+        let p_loop = p.loop_mode;
         tokio::task::spawn_blocking(move || {
             // copy drafts: the prediction's ids, its parts kept apart by an id the engine never drafts
             let mut pred: Vec<u32> = Vec::new();
@@ -1501,7 +1534,11 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
             }
             pred.truncate(app2.cfg.prediction_max);
             let mut t = app2.sessions.lock().unwrap();
-            let (plan, released) = t.plan(&text, &app2.tok, app2.cfg.tokenize_threads);
+            let (plan, released) = if p_loop {
+                t.plan_fresh(&text, &app2.tok, app2.cfg.tokenize_threads)
+            } else {
+                t.plan(&text, &app2.tok, app2.cfg.tokenize_threads)
+            };
             (plan, released, pred)
         })
         .await
@@ -1536,7 +1573,8 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     let base_flags = FLAG_KEEP
         | if p.seed.is_some() { FLAG_SEED } else { 0 }
         | if p.logprobs { FLAG_LOGPROBS } else { 0 }
-        | if p.json_mode { crate::protocol::FLAG_EXACT } else { 0 };
+        | if p.json_mode { crate::protocol::FLAG_EXACT } else { 0 }
+        | if p.loop_mode { crate::protocol::FLAG_LOOP } else { 0 };
     let submit = Submit {
         req_id: 0,
         session_id: plan.session_id,
@@ -1585,6 +1623,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         cont_top_k: p.top_k,
         cont_seed: p.seed,
         cont_flags: base_flags,
+        loop_mode: p.loop_mode,
         cached_phase1: None,
         ids: Vec::new(),
         kept: 0,
@@ -1749,7 +1788,8 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
             | crate::protocol::FLAG_IMAGES
             | if p.seed.is_some() { FLAG_SEED } else { 0 }
             | if p.logprobs { FLAG_LOGPROBS } else { 0 }
-            | if p.json_mode { crate::protocol::FLAG_EXACT } else { 0 },
+            | if p.json_mode { crate::protocol::FLAG_EXACT } else { 0 }
+            | if p.loop_mode { crate::protocol::FLAG_LOOP } else { 0 },
         n_top_logprobs: if p.logprobs { p.top_logprobs } else { 0 },
         prefix_hint: plan.reused as u32,
         stop_ids: stop_ids.clone(),
@@ -1793,6 +1833,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         cont_top_k: p.top_k,
         cont_seed: p.seed,
         cont_flags: FLAG_KEEP,
+        loop_mode: p.loop_mode,
         cached_phase1: None,
         ids: Vec::new(),
         kept: 0,
@@ -1821,7 +1862,8 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
     };
     match obj.get("model") {
         Some(Value::String(m)) if !m.is_empty() => {
-            if *m != app.cfg.model_name {
+            let lid = format!("{}-loop", app.cfg.model_name);
+            if *m != app.cfg.model_name && !(app.cfg.loop_alias && *m == lid) {
                 let body = json!({"error": {
                     "message": format!("The model '{m}' does not exist"),
                     "type": "invalid_request_error", "param": "model", "code": "model_not_found"
@@ -1868,7 +1910,7 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
     dump(&app, &req, &p, &gen);
     let id = format!("chatcmpl-{}", app.random_hex(24));
     let created = now_secs();
-    let model = app.cfg.model_name.clone();
+    let model = p.requested_model.clone();
     // non-streaming
     let (mut reasoning, mut content, mut calls, mut lp_all) = (String::new(), String::new(), Vec::new(), Vec::new());
     let mut out = Vec::new();
@@ -1958,7 +2000,7 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
         dump(&app, &req, &p, &gen);
         let id = format!("chatcmpl-{}", app.random_hex(24));
         let created = now_secs();
-        let model = app.cfg.model_name.clone();
+        let model = p.requested_model.clone();
         let chunk = |delta: Value, lp: Value, finish: Option<&str>| {
             json!({"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
                    "choices": [{"index": 0, "delta": delta, "logprobs": lp, "finish_reason": finish}]})
@@ -2044,6 +2086,7 @@ pub(crate) mod tests {
     pub(crate) fn cfg() -> ServerConfig {
         ServerConfig {
             model_name: "m".into(),
+            loop_alias: false,
             api_key: None,
             max_tokens_cap: 32768,
             prediction: true,
