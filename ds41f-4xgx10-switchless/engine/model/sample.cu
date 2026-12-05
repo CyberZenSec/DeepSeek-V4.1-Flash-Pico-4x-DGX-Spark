@@ -45,21 +45,9 @@ __device__ __forceinline__ void st_release_sys_u32(uint32_t* p, uint32_t v) {
   asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
 }
 
-__device__ __forceinline__ uint64_t mix64(uint64_t x) {
-  x ^= x >> 31;
-  x *= 0xBF58476D1CE4E5B9ull;
-  x ^= x >> 29;
-  x *= 0x94D049BB133111EBull;
-  x ^= x >> 32;
-  return x;
-}
-// Strict open (0, 1) uniform in IEEE-754 float32 (23-bit mantissa: 8388607.0f + 0.5f is exact, never rounds to 1.0f).
-__device__ __forceinline__ float unit(uint64_t h) { return ((float)(h >> 41) + 0.5f) * (1.0f / 8388608.0f); }
-// Exact finite Gumbel(0,1) noise using -log(-log1p(-v)) with 32-bit upper-tail resolution (never +inf / -inf / NaN).
-__device__ __forceinline__ float gumbel_noise(uint64_t h) {
-  const float v = fminf(((float)(h >> 32) + 0.5f) * (1.0f / 4294967296.0f), 0.99999994f);
-  return -logf(-log1pf(-v));
-}
+using model::ops::mix64;
+using model::ops::gumbel_noise;
+__device__ __forceinline__ float unit(uint64_t h) { return model::ops::unit_f32(h); }
 
 __device__ __forceinline__ bool better(float a, int ia, float b, int ib) { return a > b || (a == b && ia < ib); }
 
@@ -191,10 +179,12 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       const float e[4] = {q.x, q.y, q.z, q.w};
 #pragma unroll
       for (int c = 0; c < 4; ++c) {
-        z += expf((e[c] - m) * invT);
+        if (e[c] > -INFINITY) z += expf((e[c] - m) * invT);
         if (!greedy) {
           const int id = vocab0 + 4 * i + c;
-          const float g = e[c] * invT + gumbel_noise(mix64(base + (uint64_t)id * 0xD1B54A32D192ED03ull));
+          const float g = e[c] > -INFINITY
+                              ? (e[c] * invT + gumbel_noise(mix64(base + (uint64_t)id * 0xD1B54A32D192ED03ull)))
+                              : -INFINITY;
           if (g > gv) gv = g, gi = id, gl = e[c];
         }
       }

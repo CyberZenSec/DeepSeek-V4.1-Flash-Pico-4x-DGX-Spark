@@ -1941,4 +1941,57 @@ mod tests {
             assert_eq!(calls, vec![("run_command".into(), "{\"cmd\": \"ls -la\"}".into())], "case {idx} failed: {out:?}");
         }
     }
+
+    #[test]
+    fn stream_parser_chunk_invariance_fuzz() {
+        // Property test: StreamParser must yield identical (reasoning, content, tool_calls) regardless
+        // of how UTF-8 character boundaries are chunked, and must NEVER leak raw DSML tags into prose/reasoning.
+        let corpus = [
+            "Step 1: check weather.</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Tokyo</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"get_weather\">\n<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+            "Ok.</think>\n\n<｜DSML｜ calls calls>\n<｜DSML｜ invoke name=\"run_command\">\n<｜DSML｜ parameter<｜DSML｜ parameter name=\"cmd\" string=\"true\">ls -la</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>",
+            "Reasoning with unicode: 日本語 🚀 α+β=γ.</think>\n\nFinal answer with <html> & quotes \"ok\".<｜end▁of▁sentence｜>",
+            "Hit thinking reserve wrap-up.</think>\n\nThe answer is 42.<｜end▁of▁sentence｜>",
+        ];
+        let run = |text: &str, lens: &[usize]| -> (String, String, Vec<(String, String)>) {
+            let chars: Vec<char> = text.chars().collect();
+            let mut p = StreamParser::new(ThinkingMode::Thinking);
+            let mut out = Vec::new();
+            let mut idx = 0;
+            let mut li = 0;
+            while idx < chars.len() {
+                let step = lens[li % lens.len()].max(1);
+                let end = (idx + step).min(chars.len());
+                p.push(&chars[idx..end].iter().collect::<String>(), &mut out);
+                idx = end;
+                li += 1;
+            }
+            p.finish(&mut out);
+            let (mut r, mut c, mut calls) = (String::new(), String::new(), Vec::new());
+            for d in out {
+                match d {
+                    Delta::Reasoning(s) => r.push_str(&s),
+                    Delta::Content(s) => c.push_str(&s),
+                    Delta::ToolCall(_, n, a) => calls.push((n, a)),
+                }
+            }
+            (r, c, calls)
+        };
+        for (ci, text) in corpus.iter().enumerate() {
+            let ref_out = run(text, &[text.len()]);
+            assert!(!ref_out.0.contains("DSML") && !ref_out.1.contains("DSML"), "DSML leak in corpus {ci}");
+            for &k in &[1usize, 2, 3, 4, 5, 7, 11, 19] {
+                assert_eq!(run(text, &[k]), ref_out, "chunk size {k} mismatch on corpus {ci}");
+            }
+            // Deterministic pseudo-random chunk sizes (xorshift64)
+            let mut st: u64 = 0x20261205u64 ^ (ci as u64);
+            for trial in 0..32 {
+                let mut lens = Vec::with_capacity(16);
+                for _ in 0..16 {
+                    st ^= st << 13; st ^= st >> 7; st ^= st << 17;
+                    lens.push((st as usize % 9) + 1);
+                }
+                assert_eq!(run(text, &lens), ref_out, "random chunking trial {trial} mismatch on corpus {ci}");
+            }
+        }
+    }
 }

@@ -10,6 +10,10 @@ target_link_libraries(coll_tests dsmodel)
 add_executable(spec_batch_test tests/spec_batch_test.cu)
 target_include_directories(spec_batch_test PRIVATE ${CMAKE_SOURCE_DIR})
 
+# Wave 12 formal property & invariant tests (Gumbel finiteness/parity, CERT=2 Cauchy-Schwarz soundness, wide bounds)
+add_executable(wave12_invariants_test tests/wave12_invariants_test.cu)
+target_include_directories(wave12_invariants_test PRIVATE ${CMAKE_SOURCE_DIR})
+
 add_executable(loop_parity_test tests/loop_parity_test.cu)
 target_include_directories(loop_parity_test PRIVATE ${CMAKE_SOURCE_DIR})
 target_link_libraries(loop_parity_test dsmodel)
