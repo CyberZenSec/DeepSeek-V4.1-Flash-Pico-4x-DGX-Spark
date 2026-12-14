@@ -43,11 +43,12 @@ OFFICIAL_DIR="$DATA_DIR/ckpt-official"
 mkdir -p "$DATA_DIR/weights" "$DATA_DIR/engram-src" "$DATA_DIR/engram" \
          "$DATA_DIR/spill" "$DATA_DIR/logs" "$DATA_DIR/service" "$DATA_DIR/bin"
 
-echo "=== [1/4] Downloading deepseek-ai/DeepSeek-V4.1-Flash-1017 ==="
+MODEL_REPO="${MODEL_REPO:-deepseek-ai/DeepSeek-V4.1-Flash-1214}"
+echo "=== [1/4] Downloading $MODEL_REPO ==="
 if [ "$(basename "$HF_BIN")" = "hf" ]; then
-  "$HF_BIN" download deepseek-ai/DeepSeek-V4.1-Flash-1017 --local-dir "$OFFICIAL_DIR"
+  "$HF_BIN" download "$MODEL_REPO" --local-dir "$OFFICIAL_DIR"
 else
-  "$HF_BIN" download deepseek-ai/DeepSeek-V4.1-Flash-1017 --local-dir "$OFFICIAL_DIR"
+  "$HF_BIN" download "$MODEL_REPO" --local-dir "$OFFICIAL_DIR"
 fi
 
 CKPT_FOR_CONVERT="$OFFICIAL_DIR"

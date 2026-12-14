@@ -1,7 +1,9 @@
 // The TP=4 forward (model.h). Layer structure follows ref/inference/model.py (Block.forward with the
 // single-pass mHC, Attention, Indexer, Compressor, MoE, Engram, ParallelHead); docs/engine.md has the
 // per-step sequence and where each collective sits.
+#include "model/cjk_ban_mask.h"
 #include "model/model.h"
+#include "common/hostwait.h"
 
 #include <algorithm>
 #include <climits>
@@ -43,6 +45,16 @@ __global__ void k_route_copy(const int* ridx, const ops::StepIn* in, int L, Rout
 // DSGB10_GATE_SEP=1: a kernel that does nothing, launched without PDL between the router gate's GEMV and
 // the MoE (model.cu ffn). At 2-4 rows the gate's 48 CTAs and moe_up's grid otherwise share the SMs while the gate
 // streams its rows; with the gate ended first a tool step is 0.28 / 0.62 / 0.78 ms shorter at 2 / 3 / 4 rows.
+// fq: guard_seed's write of one unit's guard state (model.h)
+__global__ void k_guard_seed(int32_t* st, int u, int pos0, int32_t tok0, int32_t g) {
+  if (threadIdx.x != 0) return;
+  st[u] = (g & 1) ? pos0 : -1;
+  st[kMaxUnits + u] = tok0;
+  st[2 * kMaxUnits + u] = (g & 2) ? pos0 : -1;
+  st[3 * kMaxUnits + u] = tok0;
+  st[4 * kMaxUnits + u] = (g & 4) ? 1 : 0;
+}
+
 __global__ void k_gate_sep(const float* gl, int* sink) {
   if (sink && gl[blockIdx.x * kExperts + threadIdx.x] > 3.0e38f) *sink = 1;
 }
@@ -178,6 +190,27 @@ int r16_exact() {
 bool oea_solo() {
   static const bool v = getenv("DSGB10_OEA_SOLO") && atoi(getenv("DSGB10_OEA_SOLO"));
   return v;
+}
+
+// fq: DSGB10_FQ_EXACT_LAYERS=0,1,38-39: these layers' MoE routes exactly (no DSGB10_OEA re-routing, no pruning) in
+// every decode step; the rest as configured
+uint64_t fq_exact_layers() {
+  static const uint64_t m = [] {
+    uint64_t v = 0;
+    const char* e = getenv("DSGB10_FQ_EXACT_LAYERS");
+    for (const char* q = e; q && *q;) {
+      char* end;
+      long a = strtol(q, &end, 10), b = a;
+      if (end == q) break;
+      q = end;
+      if (*q == '-') b = strtol(q + 1, &end, 10), q = end;
+      for (long l = std::max(0L, a); l <= std::min(63L, b); ++l) v |= 1ull << l;
+      if (*q == ',') ++q;
+    }
+    if (v) fprintf(stderr, "model: DSGB10_FQ_EXACT_LAYERS=%s: those layers route exactly\n", e);
+    return v;
+  }();
+  return m;
 }
 
 bool unfused16() {
@@ -334,8 +367,9 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   ctl_h = halloc<uint64_t>(2);
   ctl_h[0] = ctl_h[1] = 0;
   samp_ctr = dalloc<uint32_t>(1);
-  dsml_state = dalloc<int32_t>(4 * kMaxUnits);
+  dsml_state = dalloc<int32_t>(5 * kMaxUnits);  // fq: [4U..5U) the exact-session flags (guard_seed), 0 = off
   CUDA_CHECK(cudaMemset(dsml_state, 0xff, (size_t)4 * kMaxUnits * sizeof(int32_t)));
+  CUDA_CHECK(cudaMemset(dsml_state + 4 * kMaxUnits, 0, (size_t)kMaxUnits * sizeof(int32_t)));
   for (auto& e : ev_beg) CUDA_CHECK(cudaEventCreate(&e));
   for (auto& e : ev_end) CUDA_CHECK(cudaEventCreate(&e));
   for (auto& e : ev_pf) CUDA_CHECK(cudaEventCreate(&e));
@@ -867,18 +901,8 @@ void Model::Impl::attention(int L, int R, int ctx, bool dumps, bool sub_in, Sink
   if (ncomp) {
     const int k = kv_slot(L);
     const attn::CompressorWeights cw{ratio_of(L), nullptr, nullptr, U(w.c_norm), U(w.c_wk), U(w.c_knorm)};
-    // the carry keeps a call's last 16 rows: wide64 steps emit in groups of kDecodeRows rows, in row order (a
-    // session split between two groups is two calls, as two steps)
-    for (int r0 = 0; r0 < R; r0 += kDecodeRows) {
-      attn::CompressorCarry ca = step_carry(k);
-      attn::Compressed cc = step_ckv(k);
-      attn::IndexKeys ck = step_keys(k);
-      if (ca.slot) ca.slot += r0;
-      if (cc.slot) cc.slot += r0;
-      if (ck.slot) ck.slot += r0;
-      attn::compressor_emit(ckvf + (size_t)r0 * kHead, cscf + (size_t)r0 * kHead, pos_d + r0, std::min(kDecodeRows, R - r0),
-                            cw, ca, rope_yarn, cc, ck, nullptr, 0, sb, R > kDecodeRows ? &in_d->rows : nullptr, r0);
-    }
+    attn::compressor_emit(ckvf, cscf, pos_d, R, cw, step_carry(k), rope_yarn, step_ckv(k), step_keys(k), nullptr, 0,
+                          sb, R > kDecodeRows ? &in_d->rows : nullptr, 0);
     if (mh_on && ncomp == 2 && R > kDecodeRows) spec_copy_save(k, R, sb);  // copy drafts (spec.h): for the carries
   }
   const dsk::Fp8Seg qseg[2] = {{w.wqb, w.sqb, q, kQ}, {w.ix_wqb, w.ix_sqb, iqpre, kIdxQ}};
@@ -1185,6 +1209,8 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
   const bool wide = R > kDecodeRows;
   const int wx = wide ? wide_exact() : 0;
   const int* osess = oea_solo() ? nullptr : in_d->sess;  // exact: no re-routing of one session's rows
+  const bool fqx = (fq_exact_layers() >> L) & 1ull;  // fq: this layer routes exactly (no re-routing, no pruning)
+  dsk::g_fq_exact_moe = fqx;
   const int lx = R > dsk::kLowRows && !wide ? r16_exact() : 0;
   // the wide step's shared expert beside the gate and the router (side stream sb), whenever the wide
   // MoE (moe_prefill) runs; not with DSGB10_WIDE_EXACT's decode MoE (bit 8), which computes the shared expert itself
@@ -1255,7 +1281,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       else if (const char* e2 = getenv("DSGB10_OEA")) std::sscanf(e2, "%d,%d,%d", &k0, &kp, &mr);
       return std::make_pair(k0, kp);
     }();
-    if (oea.first > 0)
+    if (oea.first > 0 && !fqx)
       dsk::router_topk_oea(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, oea.first, oea.second, st, osess,
                            &in_d->rows, in_d->tokens, in_d->pos, in_d->slot, dsml_state, kMaxUnits);
     else
@@ -1281,7 +1307,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
       else if (const char* e2 = getenv("DSGB10_OEA")) std::sscanf(e2, "%d,%d,%d", &k0, &kp, &mr);
       return std::make_pair(k0, kp);
     }();
-    if (oea.first > 0)
+    if (oea.first > 0 && !fqx)
       dsk::router_topk_oea(gl, w.gate_bias, R, kExperts, ridx, rwts, kRouteScale, oea.first, oea.second, st, osess,
                            &in_d->rows, in_d->tokens, in_d->pos, in_d->slot, dsml_state, kMaxUnits);
     else
@@ -1360,6 +1386,7 @@ void Model::Impl::ffn(int L, int R, bool dumps, Sink* sink, int pos0) {
                     &in_d->rows, 0, in_d->tokens, in_d->pos, in_d->slot, in_d->sess, dsml_state, kMaxUnits);
   }
 ffn_after_moe:
+  dsk::g_fq_exact_moe = false;
   if (route_ring) k_route_copy<<<1, 128, 0, st>>>(ridx, in_d, L, route_ring);
   l2pf(1, L + 1, R);
   join(sa);  // the mixes
@@ -1474,7 +1501,7 @@ uint64_t Model::Impl::launch_batch(const Batch& b) {
   ops::StepIn& in = in_h[n % ops::kInSlots];
   for (int r = 0; r < kMaxRows; ++r) {  // the entries past R repeat the last row's
     const int q = std::min(r, R - 1);
-    in.tokens[r] = r < R ? b.tokens[r] : 0;
+    in.tokens[r] = b.tokens[q];
     in.pos[r] = b.pos[q], in.slot[r] = unit_of[b.slot[q]], in.sess[r] = b.sess[q];
   }
   for (int k = 0; k < ops::kMaxSess; ++k) in.samp[k] = samp_of(b.sp[std::min(k, b.nsess - 1)]);
@@ -1494,15 +1521,11 @@ uint64_t Model::Impl::launch_batch(const Batch& b) {
       std::copy(in.slot, in.slot + kMaxRows, late.slot);  // units
     } else {
       if (n) wait_done(n - 1);  // the previous step has read the Engram buffers
-      const int Rg = (R > kDecodeRows && !(b.flags & (kFlagInject | kFlagInjectSub | kFlagLogits | kFlagDump)))
-                         ? ops::spec_body_rows(R)
-                         : R;
+      const int Rg = engram_pad_rows(R, b.flags);
       engram_rows(R, b.tokens, b.pos, in.slot, seq, Rg);
     }
   }
-  const int Rg = (R > kDecodeRows && !(b.flags & (kFlagInject | kFlagInjectSub | kFlagLogits | kFlagDump)))
-                     ? ops::spec_body_rows(R)
-                     : R;
+  const int Rg = engram_pad_rows(R, b.flags);
   return run_step(n, Rg, scan_ctx(pos_last), b.flags, b.sink, b.pos[0]);
 }
 
@@ -1543,8 +1566,7 @@ void Model::Impl::engram_late_batch(const int32_t* tokens) {
   if (!store) return;
   if (!late.on || !late.batch || late.any) die("model: engram_late_batch with no batch step waiting for its tokens");
   if (n_steps >= 2) wait_done(n_steps - 2);  // the step before it has read the Engram buffers
-  engram_rows(late.R, tokens, late.pos, late.slot, late.seq,
-              late.R > kDecodeRows ? ops::spec_body_rows(late.R) : late.R);
+  engram_rows(late.R, tokens, late.pos, late.slot, late.seq, engram_pad_rows(late.R, 0));
   late.on = false;
 }
 
@@ -1557,7 +1579,7 @@ void Model::Impl::engram_late_rows(int R, const int32_t* tok, const int32_t* pos
   if (n_steps >= 2) wait_done(n_steps - 2);  // the step before it has read the Engram buffers
   int32_t u[kMaxRows];  // the server's slots -> units
   for (int r = 0; r < R; ++r) u[r] = unit_of[slot[r]];
-  engram_rows(R, tok, pos, u, late.seq, ops::spec_body_rows(R));  // wide64: the bucket's rows
+  engram_rows(R, tok, pos, u, late.seq, engram_pad_rows(R, 0));  // wide64: the bucket's rows
   late.on = false;
 }
 
@@ -1565,10 +1587,14 @@ const ops::SampleOut& Model::Impl::wait(uint64_t n) {
   if (n >= n_steps) die("model: wait for step %llu, %llu launched", (unsigned long long)n, (unsigned long long)n_steps);
   const ops::SampleOut& o = out_h[n % ops::kOutSlots];
   const uint32_t want = (uint32_t)n + 1;
+  // DSGB10_HOST_WFE & 1: park on the sample's seq word (the GPU's write wakes the core) instead of spinning
+  static const bool hw = hostwait::on(1);
+  static const uint32_t hw_ns = hostwait::env_ns("DSGB10_HOST_WFE_WAIT_NS", 1000000);
   for (;;) {
     const uint32_t s = __atomic_load_n(&o.seq, __ATOMIC_ACQUIRE);
     if (s == want) break;
     if ((int32_t)(s - want) > 0) die("model: the sample of step %llu was overwritten", (unsigned long long)n);
+    if (hw) hostwait::park(&o.seq, s, hw_ns);
   }
   n_done = std::max(n_done, n + 1);
   last_n = n;
@@ -1659,12 +1685,13 @@ __global__ void __launch_bounds__(1024) k_cert_lo(const float* C, const bf16* x,
   const float n = __int_as_float(si[0]);
   __syncthreads();
   const float* c = C + (size_t)b * kVocabPart;
-  bool use_gum = false;
+  bool use_gum = false, no_cjk = false;
   float invT = 1.f;
   uint64_t base = 0;
-  if (sampled && in_d) {
+  if (in_d) {
     const ops::StepSamp& sp = in_d->samp[min(max(in_d->sess[b], 0), ops::kMaxSess - 1)];
-    if (sp.temperature > 0.f) {
+    no_cjk = sp.top_k > 0 && (sp.top_k & ops::kSampNoCjk) != 0;
+    if (sampled && sp.temperature > 0.f) {
       use_gum = true;
       invT = 1.f / sp.temperature;
       base = ops::mix64(sp.seed) ^ ((uint64_t)(uint32_t)in_d->pos[b] * 0x9E3779B97F4A7C15ull);
@@ -1675,6 +1702,7 @@ __global__ void __launch_bounds__(1024) k_cert_lo(const float* C, const bf16* x,
   float m = -INFINITY;
   int mi = INT_MAX;
   for (int i = t; i < kVocabPart; i += 1024) {
+    if (no_cjk && cjk_mask::is_banned(vocab0 + i)) continue;
     const float score =
         use_gum ? (c[i] * invT + ops::gumbel_noise(ops::mix64(base + (uint64_t)(vocab0 + i) * 0xD1B54A32D192ED03ull)))
                 : c[i];
@@ -1701,12 +1729,13 @@ __global__ void __launch_bounds__(1024) k_cert_mask(const float* C, const float*
   const float T = g[b].v, n = xn[b];
   const bool forced = force > 0 && stats[0] % (uint32_t)force == 0;
   if (b == 0 && t == 0 && forced) stats[6] += 1;
-  bool use_gum = false;
+  bool use_gum = false, no_cjk = false;
   float invT = 1.f;
   uint64_t base = 0;
-  if (sampled && in_d) {
+  if (in_d) {
     const ops::StepSamp& sp = in_d->samp[min(max(in_d->sess[b], 0), ops::kMaxSess - 1)];
-    if (sp.temperature > 0.f) {
+    no_cjk = sp.top_k > 0 && (sp.top_k & ops::kSampNoCjk) != 0;
+    if (sampled && sp.temperature > 0.f) {
       use_gum = true;
       invT = 1.f / sp.temperature;
       base = ops::mix64(sp.seed) ^ ((uint64_t)(uint32_t)in_d->pos[b] * 0x9E3779B97F4A7C15ull);
@@ -1718,6 +1747,10 @@ __global__ void __launch_bounds__(1024) k_cert_mask(const float* C, const float*
   const float* c = C + (size_t)b * kVocabPart;
   float* l = logits + (size_t)b * kVocabPart;
   for (int i = t; i < kVocabPart; i += 1024) {
+    if (no_cjk && cjk_mask::is_banned(vocab0 + i)) {
+      l[i] = -INFINITY;
+      continue;
+    }
     l[i] = (relax_ok && !use_gum) ? c[i] : -INFINITY;
     const float score =
         use_gum ? (c[i] * invT + ops::gumbel_noise(ops::mix64(base + (uint64_t)(vocab0 + i) * 0xD1B54A32D192ED03ull)))
@@ -1726,7 +1759,8 @@ __global__ void __launch_bounds__(1024) k_cert_mask(const float* C, const float*
   }
   if (relax_ok && !use_gum && t == 0 && in_d && in_d->spec == ops::kSpecVerify && !in_d->sbatch && b + 1 < R) {
     const int d = in_d->tokens[b + 1];
-    if (d >= vocab0 && d < vocab0 + kVocabPart) mask[(d - vocab0) / kCertRowsCta] = 1;
+    if (d >= vocab0 && d < vocab0 + kVocabPart && !(no_cjk && cjk_mask::is_banned(d)))
+      mask[(d - vocab0) / kCertRowsCta] = 1;
   }
 }
 // DSGB10_CERT_CHECK: row b's argmax (or Gumbel-max when sampled) in the certified logits against the full head's (l2).
@@ -1751,12 +1785,13 @@ __global__ void __launch_bounds__(1024) k_cert_check(const float* logits, const 
     __syncthreads();
   }
   if (b >= R) return;
-  bool use_gum = false;
+  bool use_gum = false, no_cjk = false;
   float invT = 1.f;
   uint64_t base = 0;
-  if (sampled && in_d) {
+  if (in_d) {
     const ops::StepSamp& sp = in_d->samp[min(max(in_d->sess[b], 0), ops::kMaxSess - 1)];
-    if (sp.temperature > 0.f) {
+    no_cjk = sp.top_k > 0 && (sp.top_k & ops::kSampNoCjk) != 0;
+    if (sampled && sp.temperature > 0.f) {
       use_gum = true;
       invT = 1.f / sp.temperature;
       base = ops::mix64(sp.seed) ^ ((uint64_t)(uint32_t)in_d->pos[b] * 0x9E3779B97F4A7C15ull);
@@ -1769,6 +1804,7 @@ __global__ void __launch_bounds__(1024) k_cert_check(const float* logits, const 
   float m1 = -INFINITY, m2 = -INFINITY, rt = 0.f;
   int i1 = INT_MAX, i2 = INT_MAX;
   for (int i = t; i < kVocabPart; i += 1024) {
+    if (no_cjk && cjk_mask::is_banned(vocab0 + i)) continue;
     const float gn =
         use_gum ? ops::gumbel_noise(ops::mix64(base + (uint64_t)(vocab0 + i) * 0xD1B54A32D192ED03ull)) : 0.f;
     const float v1 = use_gum ? (a[i] > -INFINITY ? a[i] * invT + gn : -INFINITY) : a[i];
@@ -2003,6 +2039,13 @@ void Model::engram_late_rows(int R, const int32_t* tokens, const int32_t* pos, c
   d_->engram_late_rows(R, tokens, pos, slot);
 }
 const SampleOut& Model::wait(uint64_t n) { return d_->wait(n); }
+void Model::guard_seed(int slot, int pos0, int32_t tok0, int32_t guard) {
+  static const bool off = getenv("DSGB10_GUARD_SEED") && atoi(getenv("DSGB10_GUARD_SEED")) == 0;  // fq: A/B only
+  if (off || !(guard & kGuardSeeded) || !d_->dsml_state || slot < 0 || slot >= d_->nslots) return;
+  const int u = std::min(std::max(d_->unit_of[slot], 0), kMaxUnits - 1);
+  k_guard_seed<<<1, 32, 0, d_->st>>>(d_->dsml_state, u, pos0, tok0, guard);
+  CUDA_CHECK(cudaGetLastError());
+}
 void Model::set_ctl(uint64_t v, uint64_t hi) {
   __atomic_store_n(d_->ctl_h + 1, hi, __ATOMIC_RELEASE);
   __atomic_store_n(d_->ctl_h, v, __ATOMIC_RELEASE);

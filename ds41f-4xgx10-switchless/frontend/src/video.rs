@@ -23,7 +23,7 @@ fn record(p: &Value) -> Result<Value, String> {
     }
     if let Some(n) = r.get("max_frames").or_else(|| p.get("max_frames")).cloned() {
         if !n.as_u64().map_or(false, |n| (1..=MAX_IMAGES as u64).contains(&n)) {
-            return Err(invalid("max_frames must be an integer between 1 and 100"));
+            return Err(invalid("max_frames must be an integer between 1 and 200"));
         }
         r["max_frames"] = n;
     }
@@ -108,7 +108,7 @@ pub async fn expand(req: &mut Value, addr: Option<&str>) -> Result<(), String> {
     let addr = addr.ok_or_else(|| invalid("video input requires a configured vision encoder (--vision-addr)"))?;
     let budget = MAX_IMAGES.saturating_sub(images);
     if videos.len() > budget {
-        return Err(invalid("at most 100 images and video frames combined per request"));
+        return Err(invalid("at most 200 images and video frames combined per request"));
     }
     let timeout = Duration::from_secs(90 + 80 * videos.len() as u64);
     let (reply, _) = exchange(addr, &json!({"videos": videos, "frame_budget": budget}), timeout, 0).await?;

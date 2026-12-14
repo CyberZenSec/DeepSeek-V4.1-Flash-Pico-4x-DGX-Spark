@@ -1,2 +1,2 @@
-FROM nvcr.io/nvidia/pytorch:26.07-py3
+FROM spark-ds41f:1120
 RUN pip install --no-cache-dir av

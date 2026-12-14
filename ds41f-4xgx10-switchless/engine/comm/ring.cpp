@@ -1,5 +1,6 @@
 // Collectives for the four-box ring: bootstrap, RDMA setup and the proxy thread (see ring.h).
 #include "comm/ring.h"
+#include "common/hostwait.h"
 
 #include <arpa/inet.h>
 #include <cuda.h>
@@ -483,26 +484,26 @@ Ring::Ring(const Options& o) : impl_(new Impl) {
     std::random_device rd;
     for (int d = 0; d < kDomains; d++) {
       const std::string dd = std::to_string(d);
-      open_link(I.to_next[d], F.next_dev[d].c_str(), F.gid_index, me.next_ip[d], key + "NEXT_IP" + dd, F.file,
+      open_link(I.to_next[d], me.next_dev[d].c_str(), F.gid_index, me.next_ip[d], key + "NEXT_IP" + dd, F.file,
                 I.region.ptr, I.region.size, rd());
-      open_link(I.to_prev[d], F.prev_dev[d].c_str(), F.gid_index, me.prev_ip[d], key + "PREV_IP" + dd, F.file,
+      open_link(I.to_prev[d], me.prev_dev[d].c_str(), F.gid_index, me.prev_ip[d], key + "PREV_IP" + dd, F.file,
                 I.region.ptr, I.region.size, rd());
       // Opposite rank: switched fleets use next_dev[d]; hairpinned switchless rings (DSGB10_RING_DIRECT=3)
       // pair opposite ranks across the same transit neighbor per domain: (rank>=2)^(d==1) selects prev_dev[d].
       if (I.direct) {
         const bool op = I.ring_opp && ((I.rank >= 2) ^ (d == 1));
-        open_link(I.to_opp[d], (op ? F.prev_dev[d] : F.next_dev[d]).c_str(), F.gid_index,
+        open_link(I.to_opp[d], (op ? me.prev_dev[d] : me.next_dev[d]).c_str(), F.gid_index,
                   op ? me.prev_ip[d] : me.next_ip[d], key + (op ? "PREV_IP" : "NEXT_IP") + dd, F.file,
                   I.region.ptr, I.region.size, rd());
       }
     }
     I.bootstrap();
     for (int d = 0; d < kDomains; d++) {
-      connect_link(I.to_next[d], F.next_dev[d].c_str(), F.gid_index);
-      connect_link(I.to_prev[d], F.prev_dev[d].c_str(), F.gid_index);
+      connect_link(I.to_next[d], me.next_dev[d].c_str(), F.gid_index);
+      connect_link(I.to_prev[d], me.prev_dev[d].c_str(), F.gid_index);
       if (I.direct) {
         const bool op = I.ring_opp && ((I.rank >= 2) ^ (d == 1));
-        connect_link(I.to_opp[d], (op ? F.prev_dev[d] : F.next_dev[d]).c_str(), F.gid_index);
+        connect_link(I.to_opp[d], (op ? me.prev_dev[d] : me.next_dev[d]).c_str(), F.gid_index);
       }
     }
   }
@@ -1016,7 +1017,12 @@ void Ring::Impl::proxy_loop() {
   uint64_t last_work = now_ns();
   unsigned rounds = 0;
   bool worked = false;
+  // DSGB10_HOST_WFE & 2: after a round with no work, park on the next post flag (the GPU's write wakes the core)
+  // for at most DSGB10_HOST_WFE_PROXY_NS (completions are polled again by then)
+  const bool hw = hostwait::on(2);
+  const uint32_t hw_ns = hostwait::env_ns("DSGB10_HOST_WFE_PROXY_NS", 2000);
   while (!stop.load(std::memory_order_relaxed)) {
+    bool rw = false;
     {
       Flag* f = flag(next_post % kSlots, kPost);
       if (load_acquire(&f->seq) == next_post) {
@@ -1029,7 +1035,7 @@ void Ring::Impl::proxy_loop() {
         }
         post_direct(next_post, load_relaxed(&f->nbytes), load_relaxed(&f->op));
         next_post++;
-        worked = true;
+        worked = rw = true;
       }
     }
     if (!direct) {
@@ -1040,7 +1046,7 @@ void Ring::Impl::proxy_loop() {
           post_relay(true, next_relay_prev, load_relaxed(&f->nbytes), load_relaxed(&f->op));
           if (next_relay_prev < tr.size()) tr[next_relay_prev].relay[0] = now_ns();
           next_relay_prev++;
-          worked = true;
+          worked = rw = true;
         } else if (held_prev != next_relay_prev) {
           held_prev = next_relay_prev;
           st.relay_waits++;
@@ -1055,7 +1061,7 @@ void Ring::Impl::proxy_loop() {
           post_relay(false, next_relay_next, load_relaxed(&f->nbytes), load_relaxed(&f->op));
           if (next_relay_next < tr.size()) tr[next_relay_next].relay[1] = now_ns();
           next_relay_next++;
-          worked = true;
+          worked = rw = true;
         } else if (held_next != next_relay_next) {
           held_next = next_relay_next;
           st.relay_waits++;
@@ -1063,9 +1069,14 @@ void Ring::Impl::proxy_loop() {
       }
     }
     for (int d = 0; d < kDomains; d++) {
-      if (poll(to_next[d])) worked = true;
-      if (poll(to_prev[d])) worked = true;
-      if (direct && poll(to_opp[d])) worked = true;
+      if (poll(to_next[d])) worked = rw = true;
+      if (poll(to_prev[d])) worked = rw = true;
+      if (direct && poll(to_opp[d])) worked = rw = true;
+    }
+    if (hw && !rw) {
+      const uint64_t* w = &flag(next_post % kSlots, kPost)->seq;
+      const uint64_t v = load_acquire(w);
+      if (v != next_post) hostwait::park(w, v, hw_ns);
     }
     if (backoff_ns && ++rounds == 1024) {
       rounds = 0;

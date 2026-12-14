@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include "dspark/dspark.h"
+#include "model/cjk_ban_mask.h"
 
 #include <string>
 #include <type_traits>
@@ -274,12 +275,14 @@ __global__ void __launch_bounds__(256) markov_kernel(int j, const int* ids, cons
   acc += __shfl_xor_sync(0xffffffffu, acc, 2);
   const int row = g * 8 + (lane >> 2);
   float v = __fadd_rn(logits[(size_t)jr * kVocabRank + row], acc);
+  int id = vbase + row;
+  const bool no_cjk = nz && nz[en].top_k > 0 && (nz[en].top_k & kNoiseNoCjk) != 0;
+  if (no_cjk && cjk_mask::is_banned(id)) v = -INFINITY;
   if ((lane & 3) == 0) {
     dl[(size_t)jr * kVocabRank + row] = v;
     if (bias_out) bias_out[(size_t)jr * kVocabRank + row] = acc;
   }
-  int id = vbase + row;
-  if (nz) {  // couple: a sampled entry on the Gumbel path picks by its own noise (the lanes that reach the reduction)
+  if (nz && ctd.inv[j] > 0.f && v > -INFINITY) {  // couple: a sampled entry on the Gumbel path picks by its own noise
     const NoiseSamp sp = nz[en];
     if (sp.temperature > 0.f && sp.top_k > 0 && (sp.top_k & kNoiseGumbel) && (lane & 3) == 0)
       v = v * (ctd.inv[j] / sp.temperature) + nz_gumbel(sp.seed, start[en] + 1 + j, id);
@@ -389,8 +392,11 @@ __global__ void __launch_bounds__(256) markov_wide_kernel(int j, int q0, int m, 
     if (nz) {
       const int en = ent[q];
       const NoiseSamp sp = nz[en];
-      if (sp.temperature > 0.f && sp.top_k > 0 && (sp.top_k & kNoiseGumbel) && (lane & 3) == 0)
+      if (sp.top_k > 0 && (sp.top_k & kNoiseNoCjk) && cjk_mask::is_banned(id)) {
+        v = -INFINITY;
+      } else if (ctd.inv[j] > 0.f && sp.temperature > 0.f && sp.top_k > 0 && (sp.top_k & kNoiseGumbel) && (lane & 3) == 0) {
         v = v * (ctd.inv[j] / sp.temperature) + nz_gumbel(sp.seed, start[en] + 1 + j, id);
+      }
     }
 #pragma unroll
     for (int o = 16; o >= 4; o >>= 1) {
@@ -1440,7 +1446,7 @@ void Draft::draft(const int* token, cudaStream_t s, const int* slot, int rows) {
     launch(w_.markov8 ? markov_kernel<true, false> : markov_kernel<false, false>, dim3(vrows_ / 64), dim3(256), 0, s,
            true, j, (const int*)ids_, (const Cand*)b.gcand, inject.ids, w_.markov_embed,
            w_.markov8 ? w_.markov8 : w_.markov_head, w_.markov8_s, (const float*)b.logits, b.dl, taps.bias, b.emb,
-           b.cta, b.cand, b.counter, kVocabRank * rank_, (const int*)nullptr, cpl_, (const int*)b.start, cpl_td_);
+           b.cta, b.cand, b.counter, kVocabRank * rank_, (const int*)nullptr, cpl_ ? cpl_ : samp_, (const int*)b.start, cpl_td_);
     comm_->argmax(b.cand + j, b.gcand + j, s);  // COLLECTIVE: argmax over the ranks' candidates
   }
   tap(taps.markov_embed, b.emb, nd * kMarkov * 2, s);
@@ -1678,13 +1684,13 @@ void Draft::draft_batch_head(const BatchPass& p, int R, int ndb, cudaStream_t s)
         const int m = std::min(kMarkovChunk, p.n - q0);
         launch(markov_wide_kernel, dim3(vrows_ / 64), dim3(256), 0, s, true, j, q0, m, (const int*)b.bids,
                (const Cand*)b.bgcand, w_.markov_embed, w_.markov8, w_.markov8_s, (const float*)b.blogits,
-               b.bemb, b.bcta, b.bcand, b.bcounter, kVocabRank * rank_, p.ent, cpl_, (const int*)b.bstart, cpl_td_);
+               b.bemb, b.bcta, b.bcand, b.bcounter, kVocabRank * rank_, p.ent, cpl_ ? cpl_ : samp_, (const int*)b.bstart, cpl_td_);
       }
     } else {
       launch(w_.markov8 ? markov_kernel<true, true> : markov_kernel<false, true>, dim3(vrows_ / 64, p.n), dim3(256), 0,
              s, true, j, (const int*)b.bids, (const Cand*)b.bgcand, (const int*)nullptr, w_.markov_embed,
              w_.markov8 ? w_.markov8 : w_.markov_head, w_.markov8_s, (const float*)b.blogits, b.bdl, (float*)nullptr,
-             b.bemb, b.bcta, b.bcand, b.bcounter, kVocabRank * rank_, p.ent, cpl_, (const int*)b.bstart, cpl_td_);
+             b.bemb, b.bcta, b.bcand, b.bcounter, kVocabRank * rank_, p.ent, cpl_ ? cpl_ : samp_, (const int*)b.bstart, cpl_td_);
     }
     comm_->argmax_rows(b.bcand + j * kCandStride, b.bgcand + j * kCandStride, ncand, s);  // COLLECTIVE
   }

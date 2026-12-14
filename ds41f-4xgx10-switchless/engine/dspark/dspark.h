@@ -151,6 +151,7 @@ struct NoiseSamp {
   int32_t n_top;
 };
 inline constexpr int32_t kNoiseGumbel = 1 << 30;
+inline constexpr int32_t kNoiseNoCjk = 1 << 28;
 struct CoupleTd {
   float inv[7];  // 1 / Td per depth (kDraft entries)
 };
@@ -310,6 +311,7 @@ class Draft {
   // couple: coupled drafts from now on (before any capture of draft() / draft_batch()): samp the device array of the
   // step's sessions' sampling (entry k's at samp[k]; draft() reads samp[0]), td [kDraft] the drafter temperature
   // factor per depth (> 0). Never called: the passes are today's (no kernel reads samp).
+  void set_samp(const NoiseSamp* samp) { samp_ = samp; }
   void set_couple(const NoiseSamp* samp, const float* td);
   const float* cf_raw() const { return cf_w_ ? cf_raw_ : nullptr; }  // device [16]: the MLP's inputs of the last draft()
 
@@ -354,6 +356,7 @@ class Draft {
   float *cf_w_ = nullptr, *cf_rec_ = nullptr, *cf_grec_ = nullptr, *cf_raw_ = nullptr;  // stack4: the confidence MLP (enable_cf)
   int cf_dbg_ = 0;
   int nd_cur_ = 0;  // blk7: the rows of the draft() being captured (mix())
+  const NoiseSamp* samp_ = nullptr; // per-session sampling metadata (always set by spec.cu for kNoiseNoCjk)
   const NoiseSamp* cpl_ = nullptr;  // couple: null = off
   CoupleTd cpl_td_{};
   float cpl_cf_[2] = {1.f, 0.f}, cpl_cfb_[2] = {1.f, 0.f};  // couple: the gate's logit for coupled drafts, A lg + B

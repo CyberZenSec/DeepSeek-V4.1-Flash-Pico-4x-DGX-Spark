@@ -20,7 +20,7 @@ pub const IMAGE_TOKEN_ID: u32 = 129264;
 pub const IMAGE_DIM: usize = 5120;
 /// The encoder's JSON reply for images is a few hundred bytes per image.
 const MAX_HEADER: usize = 16 << 20;
-pub const MAX_IMAGES: usize = 100;
+pub const MAX_IMAGES: usize = 200;
 pub const MAX_IMAGE_ROWS: usize = 1100;
 /// The default cap on the rows (image tokens) of all the images of one request (--max-image-rows).
 /// Memory follows rows, not the number of images: a row is 10 KiB here (bf16 x 5120) and again in the

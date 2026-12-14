@@ -123,7 +123,7 @@ __global__ void k_spec_in(const ops::StepIn* ring, uint32_t* counter, const ops:
       bool ok = d->rows >= 1 && d->rows <= cert_bodies;
       for (int r = 0; ok && r < d->rows; ++r) {
         const ops::StepSamp& sp = d->samp[min(max(d->sess[r], 0), ops::kMaxSess - 1)];
-        const int tk = sp.top_k > 0 ? (sp.top_k & (ops::kSampExact - 1)) : 0;
+        const int tk = sp.top_k > 0 ? (sp.top_k & (ops::kSampNoCjk - 1)) : 0;
         const bool greedy = !(sp.temperature > 0.f);
         const bool gum_ok = cert_sampled && sp.temperature > 0.f && sp.top_p >= 1.f && tk == 0;
         ok = (greedy || gum_ok) && sp.n_top <= 0;
@@ -927,13 +927,16 @@ void Model::Impl::bind_spec(dsw::WeightFile& wf, const dsw::WeightFile* draft) {
     sp.draft->enable_cf(w.data(), dbg);
     std::fprintf(stderr, "spec: rank %d: confidence MLP %s (hash %08x, dbg %d) for one-session drafts\n", rank, path.c_str(), h, dbg);
   }
+  // Always wire session sampling metadata to DSpark so per-request logit masks (kSampNoCjk) apply even when GCOUPLE is off.
+  static_assert(sizeof(dspark::NoiseSamp) == sizeof(ops::StepSamp) && offsetof(dspark::NoiseSamp, seed) == offsetof(ops::StepSamp, seed) &&
+                offsetof(dspark::NoiseSamp, temperature) == offsetof(ops::StepSamp, temperature) &&
+                offsetof(dspark::NoiseSamp, top_k) == offsetof(ops::StepSamp, top_k) &&
+                dspark::kNoiseGumbel == ops::kSampGumbel && dspark::kNoiseNoCjk == ops::kSampNoCjk,
+                "dspark::NoiseSamp is ops::StepSamp");
+  if (in_d) sp.draft->set_samp(reinterpret_cast<const dspark::NoiseSamp*>(in_d->samp));
   // couple: DSGB10_GCOUPLE=Td[,Td2,..] (the drafter temperature factor per depth, the last one repeats; unset or 0: off):
   // sessions on the Gumbel path (DSGB10_GSAMPLE; ops::kSampGumbel) get Gumbel-coupled drafts (dspark.h)
   if (const char* e = getenv("DSGB10_GCOUPLE"); e && *e && atof(e) > 0.) {
-    static_assert(sizeof(dspark::NoiseSamp) == sizeof(ops::StepSamp) && offsetof(dspark::NoiseSamp, seed) == offsetof(ops::StepSamp, seed) &&
-                  offsetof(dspark::NoiseSamp, temperature) == offsetof(ops::StepSamp, temperature) &&
-                  offsetof(dspark::NoiseSamp, top_k) == offsetof(ops::StepSamp, top_k) && dspark::kNoiseGumbel == ops::kSampGumbel,
-                  "dspark::NoiseSamp is ops::StepSamp");
     float td[dspark::kDraft];
     int n = 0;
     for (const char* p = e; n < dspark::kDraft && *p;) {
@@ -1671,7 +1674,7 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
     ++R;
   }
   for (int r = R; r < kMaxRows; ++r) {  // the entries past R repeat the last row's
-    in.tokens[r] = 0;
+    in.tokens[r] = in.tokens[R - 1];
     in.pos[r] = in.pos[R - 1], in.slot[r] = in.slot[R - 1], in.sess[r] = in.sess[R - 1];
   }
   for (int k = 0; k < ops::kMaxSess; ++k) in.samp[k] = samp_of(b.sp[std::min(k, b.n - 1)]);
@@ -1685,7 +1688,7 @@ uint64_t Model::Impl::launch_spec_batch(const SpecBatch& b) {
     e_seq += 2;
     in.e_wait[0] = seq[0], in.e_wait[1] = seq[1];
     if (n) wait_done(n - 1);  // the previous step has read the Engram buffers
-    engram_rows(R, in.tokens, in.pos, in.slot, seq);
+    engram_rows(R, in.tokens, in.pos, in.slot, seq, engram_pad_rows(R, 0));  // wide64: match captured body engram_seg
   }
   const cudaGraphExec_t e = spec_batch_graph(scan_ctx(pos_last));
   const int slot = (int)(n % ops::kOutSlots);

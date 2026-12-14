@@ -463,6 +463,7 @@ constexpr int kNever = 1 << 30;       // Session::dec_lo of rings that are valid
 // client dropped), and a session holds O(log E) snapshots (28 at 250k positions, not 245). As E grows
 // the multiples coarsen, so a snapshot dropped once is never wanted again.
 bool keep_snap(int s, int E, int every) {
+  if (s == every || s == 2 * every) return true;  // keep early 1K/2K system-prompt restart points
   const int64_t d = (int64_t)E - s, dense = 8ll * every;
   if (d < dense) return true;
   int64_t g = 2ll * every;
@@ -518,6 +519,28 @@ struct Flight {
   uint32_t why_done = 0;
 };
 
+// fq: the exact-routing guards (Model::guard_seed) as of the flight's last token sent, the next run's first: DSML once
+// this turn sent ｜DSML｜; <think> by the last think marker in the tokens sent, else in the prompt's tail (the chat
+// template opens or closes it there); an exact session (response_format JSON) throughout. DSGB10_EXACT_JSON=0 leaves
+// JSON requests to the pruning (A/B only).
+int32_t guard_of(const Flight& f) {
+  static const bool exact_json = !getenv("DSGB10_EXACT_JSON") || atoi(getenv("DSGB10_EXACT_JSON")) != 0;
+  int32_t g = model::Model::kGuardSeeded;
+  for (const int32_t t : f.out)
+    if (t == 128825) {
+      g |= 1;
+      break;
+    }
+  int th = -1;  // 1: inside <think>, 0: not, -1: no marker yet
+  auto mark = [](int32_t t) { return t == 128821 ? 1 : (t == 128822 || t == 1) ? 0 : -1; };
+  for (auto it = f.out.rbegin(); th < 0 && it != f.out.rend(); ++it) th = mark(*it);
+  const size_t np = f.rq.prompt.size();
+  for (size_t i = 0; th < 0 && i < std::min<size_t>(np, 256); ++i) th = mark(f.rq.prompt[np - 1 - i]);
+  if (th == 1) g |= 2;
+  if (exact_json && (f.rq.h.flags & fe::kFlagExact)) g |= 4;
+  return g;
+}
+
 // b's drafts and steps added to a's (a request's decode slices)
 void add(DecodeEnd& a, const DecodeEnd& b) {
   a.vsteps += b.vsteps, a.verified += b.verified, a.accepted += b.accepted;
@@ -562,7 +585,9 @@ class Server {
       if (n >= 1 && a > 0) return std::make_tuple(std::min(8, a), std::min(12, a), a);
       return std::make_tuple(0, 0, 0);
     }();
-    if (std::get<2>(bp_w) <= 0 || !rot_.empty() || ready_.empty()) return;
+    if (std::get<2>(bp_w) <= 0 || ready_.empty()) return;
+    const bool paused_rot = !rot_.empty();
+    if (paused_rot && (int)ready_.size() >= bp.second) return;
     if (ready_.front().h.req_id == last_req) return;
     static const bool bp_warm = !getenv("DSGB10_BATCH_PREFILL_WARM") || atoi(getenv("DSGB10_BATCH_PREFILL_WARM")) != 0;
     const Request& rf = ready_.front();
@@ -579,7 +604,7 @@ class Server {
     last_req = ready_.front().h.req_id;
     const int cap_n = std::min<int>((int)slot_.size(), model::ops::kMaxSess);
     const double t0 = now_s();
-    const double max_s = std::get<2>(bp_w) * 1e-3;
+    const double max_s = (paused_rot ? std::min(4, std::get<2>(bp_w)) : std::get<2>(bp_w)) * 1e-3;
     while ((int)ready_.size() < cap_n) {
       const double rem = max_s - (now_s() - t0);
       if (rem <= 0) break;
@@ -993,6 +1018,17 @@ class Server {
     const int nt = lp ? std::min<int>({(int)rq.h.n_top_logprobs, model::ops::kTopLogprobs, o.n_top}) : 0;
     const fe::TokensHeader t{rq.h.req_id, 1, (lp ? fe::kTokLogprobs : 0u) | (nt ? fe::kTokTop : 0u)};
     const uint32_t id = (uint32_t)o.row[row].token;
+    {  // fq (DSGB10_EMIT_LOG=FILE, measurement only): every token sent, as "req token row step_rows rows logit flags"
+      static FILE* const elog = [] {
+        const char* v = getenv("DSGB10_EMIT_LOG");
+        return v && *v ? std::fopen(v, "a") : (FILE*)nullptr;
+      }();
+      if (elog) {
+        std::fprintf(elog, "%llu %u %d %d %d %.4f %u\n", (unsigned long long)rq.h.req_id, id, row, o.step_rows, o.rows,
+                     o.row[row].value, o.row[row].flags);
+        std::fflush(elog);
+      }
+    }
     Frame f(fe::kTokens);
     f.add(&t).add(&id);
     if (lp) f.add(&o.row[row].logprob);
@@ -1092,6 +1128,11 @@ class Server {
     std::vector<Cand> cands;
     std::deque<Request> skipped;
     std::set<uint64_t> seen_sid;
+    // local patch (end-snapshot race): the sessions this batch's forks restore from. A resume drops its own
+    // state past its restart point (kStDrop releases the end snapshot), so a session may not be both resumed
+    // and a fork's base in one batch: the fork's kEnd plan, made before any op runs, would find no end
+    // snapshot ("state: session N has no end snapshot"). Such a request waits for the next round.
+    std::set<uint64_t> batch_src;
     std::vector<char> used_slot(slot_.size(), 0);
     auto pick_free = [&](int need) -> int {
       const int ns = (int)slot_.size();
@@ -1146,7 +1187,7 @@ class Server {
         Session* src = ex ? ex : (h.base_session_id ? find(h.base_session_id) : nullptr);
         if (ex) {
           is_existing = true;
-          if (!bp_warm || n > kBatchWarmMaxCtx || m_.state_info(ex->h).on_disk) {
+          if (!bp_warm || n > kBatchWarmMaxCtx || m_.state_info(ex->h).on_disk || batch_src.count(h.session_id)) {
             ok = false;
           } else if (ex->slot >= 0 && !fits(ex->slot, need)) {
             ok = false;
@@ -1168,7 +1209,7 @@ class Server {
         } else {
           bool warm_fork = false;
           if (src) {
-            if (m_.state_info(src->h).on_disk) {
+            if (m_.state_info(src->h).on_disk || seen_sid.count(h.base_session_id)) {
               ok = false;
             } else {
               const int p = std::min(lcp(src->hist, rq.prompt), n - 1);
@@ -1202,6 +1243,7 @@ class Server {
       }
       used_slot[s] = 1;
       seen_sid.insert(h.session_id);
+      if (src_id && src_id != h.session_id) batch_src.insert(src_id);
       cands.push_back(Cand{std::move(rq), s, need, src_id, is_existing, src_live, pl});
     }
     if ((int)cands.size() < min_n) {
@@ -1231,9 +1273,13 @@ class Server {
       f.t_start = now_s();
       f.sp.temperature = h.temperature;
       f.sp.top_p = h.top_p;
-      f.sp.top_k = model::gsample_top_k((int32_t)std::min<uint32_t>(h.top_k, (1u << 29) - 1), h.temperature, h.top_p,
-                                        (h.flags & fe::kFlagSeed) != 0);
+      f.sp.top_k = model::gsample_top_k((int32_t)std::min<uint32_t>(h.top_k, (uint32_t)(model::ops::kSampNoCjk - 1)),
+                                        h.temperature, h.top_p, (h.flags & fe::kFlagSeed) != 0);
       if (h.flags & fe::kFlagExact) f.sp.top_k |= model::ops::kSampExact;
+      {
+        static const int ban_cjk_env = getenv("DSGB10_BAN_CJK") ? atoi(getenv("DSGB10_BAN_CJK")) : 1;
+        if (ban_cjk_env >= 2 || (ban_cjk_env == 1 && (h.flags & fe::kFlagNoCjk))) f.sp.top_k |= model::ops::kSampNoCjk;
+      }
       f.sp.n_top = (h.flags & fe::kFlagLogprobs) ? (int32_t)std::min<uint32_t>(h.n_top_logprobs, model::ops::kTopLogprobs) : 0;
       if ((h.flags & fe::kFlagLogprobs) && f.sp.n_top < 1) f.sp.n_top = 1;
       if (force_ntop > 0) f.sp.n_top = std::min(force_ntop, (int)model::ops::kTopLogprobs);
@@ -1500,9 +1546,13 @@ class Server {
     f.sp.top_p = h.top_p;
     // couple (DSGB10_GSAMPLE): the Gumbel-path bit rides in top_k (model.h); without the variable this is the old value
     // (a top-k of 2^30 or more keeps every token either way)
-    f.sp.top_k = model::gsample_top_k((int32_t)std::min<uint32_t>(h.top_k, (1u << 29) - 1), h.temperature, h.top_p,
-                                      (h.flags & fe::kFlagSeed) != 0);
+    f.sp.top_k = model::gsample_top_k((int32_t)std::min<uint32_t>(h.top_k, (uint32_t)(model::ops::kSampNoCjk - 1)),
+                                      h.temperature, h.top_p, (h.flags & fe::kFlagSeed) != 0);
     if (h.flags & fe::kFlagExact) f.sp.top_k |= model::ops::kSampExact;
+    {
+      static const int ban_cjk_env = getenv("DSGB10_BAN_CJK") ? atoi(getenv("DSGB10_BAN_CJK")) : 1;
+      if (ban_cjk_env >= 2 || (ban_cjk_env == 1 && (h.flags & fe::kFlagNoCjk))) f.sp.top_k |= model::ops::kSampNoCjk;
+    }
     f.sp.n_top = (h.flags & fe::kFlagLogprobs) ? (int32_t)std::min<uint32_t>(h.n_top_logprobs, model::ops::kTopLogprobs) : 0;
     // stack4: a request that wants logprobs keeps the full head (the certified head gives the argmax, not the partition sum)
     if ((h.flags & fe::kFlagLogprobs) && f.sp.n_top < 1) f.sp.n_top = 1;
@@ -1968,6 +2018,7 @@ class Server {
     c.spec_gate = o_.spec_gate;
     std::copy(o_.spec_row_ms, o_.spec_row_ms + model::ops::kDrafts + 1, c.spec_row_ms);
     c.spec_tok = f.spec_tok, c.spec_ms = f.spec_ms;  // the drafts' rate goes on from the last run
+    c.guard = guard_of(f);
     const double t_dec = now_s();
     issue(c);
     std::vector<int32_t> samples;
@@ -2031,6 +2082,7 @@ class Server {
       std::copy(f.rq.stop.begin(), f.rq.stop.end(), x.stop);
       x.sp = f.sp;
       x.spec_tok = f.spec_tok, x.spec_ms = f.spec_ms;  // the drafts' rate goes on from the last run
+      x.guard = guard_of(f);
     }
     Cmd c{};
     c.op = drafts ? kCmdSpecBatch : kCmdBatch;
@@ -2182,6 +2234,19 @@ class Server {
   // requests held for the session go on.
   void finish(Flight& f, uint32_t why) {
     const fe::SubmitHeader& h = f.rq.h;
+    {  // fq (DSGB10_HIST_DUMP=FILE, measurement only): each finished request's prompt and reply as token ids, a line each
+      static FILE* const hd = [] {
+        const char* v = getenv("DSGB10_HIST_DUMP");
+        return v && *v ? std::fopen(v, "a") : (FILE*)nullptr;
+      }();
+      if (hd) {
+        std::fprintf(hd, "%llu %zu %zu", (unsigned long long)h.req_id, f.rq.prompt.size(), f.out.size());
+        for (const int32_t t : f.rq.prompt) std::fprintf(hd, " %d", t);
+        for (const int32_t t : f.out) std::fprintf(hd, " %d", t);
+        std::fprintf(hd, "\n");
+        std::fflush(hd);
+      }
+    }
     if (f.t_done <= 0) done(f.rq, why, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first);
     Io::forget(f.rq);
     const double t_end = f.t_done > 0 ? f.t_done : now_s();  // DSGB10_END_EARLY: its DONE went out inside its run

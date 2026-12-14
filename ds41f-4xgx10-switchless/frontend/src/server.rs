@@ -15,7 +15,7 @@ use crate::session::SessionTable;
 use crate::tokenizer::{StreamDecoder, Tokenizer};
 use axum::body::Bytes;
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -34,7 +34,8 @@ pub struct ServerConfig {
     /// Advertise `<model_name>-loop` (opt-in R5-A@300 d=2 looping; default model stays d=1).
     pub loop_alias: bool,
     pub api_key: Option<String>,
-    /// Default and cap for max_tokens (the kit's DSV41_MAX_NEW_TOKENS).
+    /// Default and cap for max_tokens (the kit's DSV41_MAX_NEW_TOKENS). 0 means follow the engine's
+    /// context window: no cap besides the context window itself.
     pub max_tokens_cap: u32,
     /// Copy drafts (`--prediction`): pass a request's `prediction` text to the engine as token ids (drafts
     /// only: the engine verifies every token, so the reply is the same with or without it). Off: the
@@ -178,6 +179,8 @@ pub struct App {
     sessions: Mutex<SessionTable>,
     think_end_id: Option<u32>,
     counter: AtomicU64,
+    /// TensorFold + vLLM-compat Prometheus counters & histograms (metrics.rs)
+    pub metrics: crate::metrics::Metrics,
 }
 
 impl App {
@@ -195,6 +198,7 @@ impl App {
             sessions: Mutex::new(SessionTable::new(256, 16 << 20)),
             think_end_id,
             counter: AtomicU64::new(0),
+            metrics: crate::metrics::Metrics::new(),
         })
     }
 
@@ -238,6 +242,7 @@ pub fn router(app: Arc<App>) -> Router {
     let max_body = app.cfg.max_body_bytes;
     let routes = Router::new()
         .route("/health", get(health))
+        .route("/metrics", get(metrics))
         .route("/v1/models", get(models))
         .route("/v1/models/{id}", get(model_by_id))
         .route("/v1/chat/completions", post(chat))
@@ -357,6 +362,19 @@ fn check_auth(app: &App, headers: &HeaderMap) -> Result<(), Response> {
     }
 }
 
+async fn metrics(State(app): State<Arc<App>>) -> Response {
+    let (in_flight, waiting, passed, refused) = app.gate.counts();
+    let body = app.metrics.render_with_compat(
+        in_flight as u64,
+        waiting as u64,
+        passed,
+        refused,
+        app.image_rows.in_flight() as u64,
+        &app.cfg.model_name,
+    );
+    (StatusCode::OK, [("content-type", "text/plain; version=0.0.4; charset=utf-8")], body).into_response()
+}
+
 async fn health(State(app): State<Arc<App>>) -> Response {
     if app.gate.held() {
         let msg = format!("the ring is lent to a development job: requests wait up to {} s\n", app.gate.hold_limit().as_secs());
@@ -415,12 +433,17 @@ pub struct Prepared {
     pub parallel_tool_calls: bool,
     pub json_mode: bool,
     pub loop_mode: bool,
+    pub no_cjk: bool,
     pub requested_model: String,
     pub logprobs: bool,
     pub top_logprobs: u32,
     pub stream: bool,
     pub include_usage: bool,
     pub max_tokens: u32,
+    /// what the client asked for, None if it sent nothing or null
+    pub max_tokens_asked: Option<u64>,
+    /// true when the client's value was greater than the cap and was lowered by --max-tokens
+    pub max_tokens_capped: bool,
     pub temperature: f32,
     pub top_p: f32,
     pub top_k: u32,
@@ -552,6 +575,16 @@ pub fn effort_budget(v: Option<&Value>, default: i64) -> Result<i64, String> {
         }
         Some(v) => Err(invalid_effort(v)),
     }
+}
+
+fn contains_han(s: &str) -> bool {
+    s.chars().any(|ch| {
+        let cp = ch as u32;
+        (0x3400..=0x4DBF).contains(&cp)
+            || (0x4E00..=0x9FFF).contains(&cp)
+            || (0xF900..=0xFAFF).contains(&cp)
+            || (0x20000..=0x2FA1F).contains(&cp)
+    })
 }
 
 fn bool_opt(m: &Map<String, Value>, k: &str) -> Result<Option<bool>, String> {
@@ -926,10 +959,15 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     };
 
     // sampling and limits
-    let max_tokens = match r.get("max_completion_tokens").filter(|v| !v.is_null()).or(r.get("max_tokens").filter(|v| !v.is_null())) {
-        None => cfg.max_tokens_cap,
+    let cap = if cfg.max_tokens_cap == 0 { u32::MAX } else { cfg.max_tokens_cap };
+    let (max_tokens, max_tokens_asked, max_tokens_capped) = match r.get("max_completion_tokens").filter(|v| !v.is_null()).or(r.get("max_tokens").filter(|v| !v.is_null())) {
+        None => (cap, None, false),
         Some(v) => match num_i64(v) {
-            Some(n) if n >= 1 => (n as u64).min(cfg.max_tokens_cap as u64) as u32,
+            Some(n) if n >= 1 => {
+                let asked = n as u64;
+                let effective = asked.min(cap as u64) as u32;
+                (effective, Some(asked), asked > cap as u64)
+            }
             _ => return Err("max_tokens must be a positive integer".into()),
         },
     };
@@ -1014,6 +1052,18 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
             _ => return Err("loop_depth must be 1 or 2".into()),
         }
     }
+    let allow_cjk = match bool_opt(r, "allow_cjk")? {
+        Some(v) => Some(v),
+        None => match ctk {
+            Some(c) => bool_opt(c, "allow_cjk")?,
+            None => None,
+        },
+    };
+    let no_cjk = match allow_cjk {
+        Some(true) => false,
+        Some(false) => true,
+        None => !contains_han(&prompt),
+    };
     Ok(Prepared {
         prompt,
         mode,
@@ -1022,12 +1072,15 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
         parallel_tool_calls,
         json_mode,
         loop_mode,
+        no_cjk,
         requested_model,
         logprobs,
         top_logprobs,
         stream,
         include_usage,
         max_tokens,
+        max_tokens_asked,
+        max_tokens_capped,
         temperature,
         top_p,
         top_k,
@@ -1213,6 +1266,10 @@ struct Gen {
     done: bool,
     t0: Instant,
     first_token: Option<Instant>,
+    /// tokens the engine sent so far (counted into /metrics as they arrive)
+    produced: u64,
+    /// the finish was recorded in /metrics (else Drop records an abandon)
+    metered: bool,
 }
 
 impl Gen {
@@ -1227,6 +1284,8 @@ impl Gen {
             match ev {
                 EngineEvent::Tokens(t) => {
                     self.first_token.get_or_insert_with(Instant::now);
+                    self.produced += t.ids.len() as u64;
+                    self.app.metrics.tokens(t.ids.len() as u64);
                     let k_top = self.n_top_logprobs as usize;
                     for (idx, &id) in t.ids.iter().enumerate() {
                         self.ids.push(id);
@@ -1447,6 +1506,14 @@ impl Gen {
                     };
                     let total = self.t0.elapsed().as_secs_f64();
                     let ttft = self.first_token.map_or(total, |t| (t - self.t0).as_secs_f64());
+                    self.app.metrics.finish(
+                        self.produced,
+                        usage.prompt as u64,
+                        usage.cached as u64,
+                        self.first_token.map(|t| (t - self.t0).as_secs_f64()),
+                        total,
+                    );
+                    self.metered = true;
                     if let Some(dir) = &self.app.cfg.dump_dir {
                         // the output's ids: the first `kept` count as output, the rest came after a stop
                         let rec = json!({"req_id": self.req_id, "ids": self.ids, "kept": self.kept, "finish": finish.as_str(),
@@ -1491,6 +1558,9 @@ impl Gen {
 
 impl Drop for Gen {
     fn drop(&mut self) {
+        if !self.metered {
+            self.app.metrics.abandon(self.produced);
+        }
         if !self.done {
             // The client went away mid-request. A cancelled session keeps what it processed, of
             // which what we received is a prefix: still good for the conversation's next turn.
@@ -1574,7 +1644,8 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         | if p.seed.is_some() { FLAG_SEED } else { 0 }
         | if p.logprobs { FLAG_LOGPROBS } else { 0 }
         | if p.json_mode { crate::protocol::FLAG_EXACT } else { 0 }
-        | if p.loop_mode { crate::protocol::FLAG_LOOP } else { 0 };
+        | if p.loop_mode { crate::protocol::FLAG_LOOP } else { 0 }
+        | if p.no_cjk { crate::protocol::FLAG_NO_CJK } else { 0 };
     let submit = Submit {
         req_id: 0,
         session_id: plan.session_id,
@@ -1601,6 +1672,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     };
     // where it starts (counts only); rank 0's "serve: req N restart:" line says what the engine found
     eprintln!("req {req_id} plan: {}", plan.describe(p.prompt.len()));
+    log_max_tokens_trim(req_id, &p, ctx, plan.ids.len());
     Ok(Gen {
         app: app.clone(),
         _pass: pass,
@@ -1633,6 +1705,8 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         done: false,
         t0: Instant::now(),
         first_token: None,
+        produced: 0,
+        metered: false,
     })
 }
 
@@ -1789,7 +1863,8 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
             | if p.seed.is_some() { FLAG_SEED } else { 0 }
             | if p.logprobs { FLAG_LOGPROBS } else { 0 }
             | if p.json_mode { crate::protocol::FLAG_EXACT } else { 0 }
-            | if p.loop_mode { crate::protocol::FLAG_LOOP } else { 0 },
+            | if p.loop_mode { crate::protocol::FLAG_LOOP } else { 0 }
+            | if p.no_cjk { crate::protocol::FLAG_NO_CJK } else { 0 },
         n_top_logprobs: if p.logprobs { p.top_logprobs } else { 0 },
         prefix_hint: plan.reused as u32,
         stop_ids: stop_ids.clone(),
@@ -1811,6 +1886,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         plan.base_session_id,
         plan.reused
     );
+    log_max_tokens_trim(req_id, &p, ctx, ids.len());
     Ok(Gen {
         app: app.clone(),
         _pass: pass,
@@ -1832,7 +1908,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         cont_top_p: p.top_p,
         cont_top_k: p.top_k,
         cont_seed: p.seed,
-        cont_flags: FLAG_KEEP,
+        cont_flags: FLAG_KEEP | if p.no_cjk { crate::protocol::FLAG_NO_CJK } else { 0 },
         loop_mode: p.loop_mode,
         cached_phase1: None,
         ids: Vec::new(),
@@ -1843,6 +1919,8 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         done: false,
         t0: Instant::now(),
         first_token: None,
+        produced: 0,
+        metered: false,
     })
 }
 
@@ -1927,6 +2005,7 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
                         calls.push(tool_call_json(app.cfg.encoding, None, app.random_hex(24), &name, args));
                     }
                 }
+                Delta::ToolCallStart(_, _) | Delta::ToolCallArgs(_, _) => {}
             }
         }
         match end {
@@ -1950,7 +2029,53 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
     let body = json!({"id": id, "object": "chat.completion", "created": created, "model": model,
         "choices": [{"index": 0, "message": message, "logprobs": logprobs_val, "finish_reason": finish.as_str()}],
         "usage": usage.json()});
-    (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
+    let mut resp = (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response();
+    add_max_tokens_headers(&mut resp, p.max_tokens_asked, p.max_tokens_capped, p.max_tokens);
+    resp
+}
+
+/// Adds the x-max-tokens-requested and x-max-tokens-effective headers when the client's value was
+/// lowered by --max-tokens.
+fn add_max_tokens_headers(resp: &mut Response, asked: Option<u64>, capped: bool, effective: u32) {
+    if !capped {
+        return;
+    }
+    if let Some(asked) = asked {
+        if let Ok(v) = HeaderValue::from_str(&asked.to_string()) {
+            resp.headers_mut().insert("x-max-tokens-requested", v);
+        }
+    }
+    if let Ok(v) = HeaderValue::from_str(&effective.to_string()) {
+        resp.headers_mut().insert("x-max-tokens-effective", v);
+    }
+}
+
+/// The warning texts for a request whose max_tokens was trimmed, empty when it was not.
+fn max_tokens_trim_notes(p: &Prepared, ctx: usize, prompt_len: usize) -> Vec<String> {
+    let mut notes = Vec::new();
+    if p.max_tokens_capped {
+        let asked = p.max_tokens_asked.unwrap_or(p.max_tokens as u64);
+        notes.push(format!(
+            "max_tokens {asked} lowered to {} by --max-tokens",
+            p.max_tokens
+        ));
+    }
+    let room = ctx.saturating_sub(prompt_len);
+    if let Some(asked) = p.max_tokens_asked {
+        if asked.min(p.max_tokens as u64) > room as u64 {
+            notes.push(format!(
+                "max_tokens {asked} lowered to {room} by the context window ({ctx} tokens, prompt {prompt_len})"
+            ));
+        }
+    }
+    notes
+}
+
+/// Prints one warning line per trim of the request's max_tokens.
+fn log_max_tokens_trim(req_id: u64, p: &Prepared, ctx: usize, prompt_len: usize) {
+    for note in max_tokens_trim_notes(p, ctx, prompt_len) {
+        eprintln!("req {req_id} warning: {note}");
+    }
 }
 
 /// The request's record, with --dump-dir.
@@ -1968,6 +2093,9 @@ fn dump(app: &App, req: &Value, p: &Prepared, gen: &Gen) {
 /// a comment after KEEP_ALIVE without an event (waiting at the gate, or for a long prefill).
 fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Response {
     let (tx, rx) = mpsc::channel::<Event>(256);
+    let max_tokens_asked = p.max_tokens_asked;
+    let max_tokens_capped = p.max_tokens_capped;
+    let max_tokens_effective = p.max_tokens;
     tokio::spawn(async move {
         let last = |e: ApiError| {
             let tx = tx.clone();
@@ -1997,6 +2125,7 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
             Ok(g) => g,
             Err(e) => return last(e).await,
         };
+        gen.parser.set_stream_tools(true);
         dump(&app, &req, &p, &gen);
         let id = format!("chatcmpl-{}", app.random_hex(24));
         let created = now_secs();
@@ -2038,6 +2167,22 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
                         emitted_calls += 1;
                         json!({"tool_calls": [tool_call_json(app.cfg.encoding, Some(i), app.random_hex(24), &name, args)]})
                     }
+                    Delta::ToolCallStart(i, name) => {
+                        if !p.parallel_tool_calls && emitted_calls >= 1 {
+                            continue;
+                        }
+                        emitted_calls += 1;
+                        json!({"tool_calls": [tool_call_json(app.cfg.encoding, Some(i), app.random_hex(24), &name, "{".into())]})
+                    }
+                    Delta::ToolCallArgs(i, frag) => {
+                        if !p.parallel_tool_calls && i >= 1 {
+                            continue;
+                        }
+                        if frag.is_empty() {
+                            continue;
+                        }
+                        json!({"tool_calls": [{"index": i, "function": {"arguments": frag}}]})
+                    }
                 };
                 let lp = step_lp.take().unwrap_or(Value::Null);
                 if send(chunk(delta, lp, None)).await.is_err() {
@@ -2076,7 +2221,9 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
     });
     let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
     let stream = futures_util::StreamExt::map(stream, Ok::<_, Infallible>);
-    Sse::new(stream).keep_alive(KeepAlive::new().interval(KEEP_ALIVE)).into_response()
+    let mut resp = Sse::new(stream).keep_alive(KeepAlive::new().interval(KEEP_ALIVE)).into_response();
+    add_max_tokens_headers(&mut resp, max_tokens_asked, max_tokens_capped, max_tokens_effective);
+    resp
 }
 
 #[cfg(test)]
@@ -2211,6 +2358,93 @@ pub(crate) mod tests {
 
     fn request() -> Value {
         json!({"messages": [{"role": "user", "content": "hi"}]})
+    }
+
+    #[test]
+    fn max_tokens_follows_context_when_unset() {
+        let mut cfg = cfg();
+        cfg.max_tokens_cap = 0;
+        let mut r = request();
+        r["max_tokens"] = json!(160000);
+        let p = prepare(&cfg, &r).unwrap();
+        assert_eq!(p.max_tokens, 160000);
+        assert!(!p.max_tokens_capped);
+        let p = prepare(&cfg, &request()).unwrap();
+        assert_eq!(p.max_tokens, u32::MAX);
+        let mut r = request();
+        r["max_completion_tokens"] = json!(160000);
+        let p = prepare(&cfg, &r).unwrap();
+        assert_eq!(p.max_tokens, 160000);
+    }
+
+    #[test]
+    fn max_tokens_cap_still_applies_and_is_reported() {
+        let cfg = cfg();
+        let mut r = request();
+        r["max_tokens"] = json!(160000);
+        let p = prepare(&cfg, &r).unwrap();
+        assert_eq!(p.max_tokens, 32768);
+        assert_eq!(p.max_tokens_asked, Some(160000));
+        assert!(p.max_tokens_capped);
+        let mut r = request();
+        r["max_tokens"] = json!(1000);
+        let p = prepare(&cfg, &r).unwrap();
+        assert_eq!(p.max_tokens, 1000);
+        assert!(!p.max_tokens_capped);
+        let mut r = request();
+        r["max_tokens"] = json!(32768);
+        let p = prepare(&cfg, &r).unwrap();
+        assert_eq!(p.max_tokens, 32768);
+        assert!(!p.max_tokens_capped);
+    }
+
+    #[test]
+    fn max_tokens_trim_notes_text() {
+        let cfg = cfg();
+        let mut r = request();
+        r["max_tokens"] = json!(160000);
+        let p = prepare(&cfg, &r).unwrap();
+        let notes = max_tokens_trim_notes(&p, 1_000_000, 10);
+        assert!(notes.iter().any(|n| n.contains("160000 lowered to 32768 by --max-tokens")));
+        let p = prepare(&cfg, &request()).unwrap();
+        assert!(max_tokens_trim_notes(&p, 1_000_000, 10).is_empty());
+        let mut r = request();
+        r["max_tokens"] = json!(1000);
+        let p = prepare(&cfg, &r).unwrap();
+        let notes = max_tokens_trim_notes(&p, 500, 100);
+        assert!(notes.iter().any(|n| n.contains("context window")));
+    }
+
+    #[test]
+    fn max_tokens_headers_only_when_capped() {
+        let mut resp = (StatusCode::OK, [("content-type", "application/json")], "{}".to_string()).into_response();
+        add_max_tokens_headers(&mut resp, Some(160000), true, 32768);
+        assert_eq!(resp.headers().get("x-max-tokens-requested").unwrap(), "160000");
+        assert_eq!(resp.headers().get("x-max-tokens-effective").unwrap(), "32768");
+        let mut resp = (StatusCode::OK, [("content-type", "application/json")], "{}".to_string()).into_response();
+        add_max_tokens_headers(&mut resp, Some(1000), false, 1000);
+        assert!(resp.headers().get("x-max-tokens-requested").is_none());
+        assert!(resp.headers().get("x-max-tokens-effective").is_none());
+    }
+
+    #[test]
+    fn max_tokens_trim_notes_unset_cap() {
+        let mut c = cfg();
+        c.max_tokens_cap = 0;
+
+        let mut r = request();
+        let p = prepare(&c, &r).unwrap();
+        assert!(max_tokens_trim_notes(&p, 500, 100).is_empty());
+
+        r["max_tokens"] = json!(160000);
+        let p = prepare(&c, &r).unwrap();
+        let notes = max_tokens_trim_notes(&p, 500, 100);
+        assert!(notes
+            .iter()
+            .any(|n| n.contains("160000 lowered to 400 by the context window")));
+
+        let p = prepare(&c, &r).unwrap();
+        assert!(max_tokens_trim_notes(&p, 1_000_000, 10).is_empty());
     }
 
     /// A server started with --thinking.
@@ -2752,6 +2986,16 @@ pub(crate) mod tests {
         // Valid logprobs + parallel_tool_calls
         let p = prepare(&c, &json!({"messages": ok_msg, "logprobs": true, "top_logprobs": 5, "parallel_tool_calls": false})).unwrap();
         assert!(p.logprobs && p.top_logprobs == 5 && !p.parallel_tool_calls);
+
+        // CJK logit ban: default auto-bans on non-Han prompts, auto-unlocks on Han prompts, explicit override wins
+        assert!(p.no_cjk);
+        let p_han = prepare(&c, &json!({"messages": [{"role": "user", "content": "Translate 你好世界 to English"}]})).unwrap();
+        assert!(!p_han.no_cjk);
+        let p_han_force = prepare(&c, &json!({"messages": [{"role": "user", "content": "Translate 你好世界 to English"}], "allow_cjk": false})).unwrap();
+        assert!(p_han_force.no_cjk);
+        let p_en_allow = prepare(&c, &json!({"messages": ok_msg, "chat_template_kwargs": {"allow_cjk": true}})).unwrap();
+        assert!(!p_en_allow.no_cjk);
+        assert!(prepare(&c, &json!({"messages": ok_msg, "allow_cjk": "yes"})).is_err());
 
         // Non-stream and stream JSON fence stripping
         assert_eq!(strip_json_fences("```json\n{\"a\": 1}\n```"), "{\"a\": 1}");

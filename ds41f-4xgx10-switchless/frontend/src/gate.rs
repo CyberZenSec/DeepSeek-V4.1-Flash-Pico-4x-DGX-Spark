@@ -170,6 +170,12 @@ impl Gate {
         )
     }
 
+    /// Current counters for /metrics: (in_flight, waiting, passed, refused).
+    pub fn counts(&self) -> (u32, u32, u64, u64) {
+        let s = self.st.lock().unwrap();
+        (s.in_flight, s.waiting, s.passed, s.refused)
+    }
+
     /// Whether a request would pass now, without waiting: the ring not lent, the engine connected.
     pub fn open(&self, connected: bool) -> bool {
         let s = self.st.lock().unwrap();
