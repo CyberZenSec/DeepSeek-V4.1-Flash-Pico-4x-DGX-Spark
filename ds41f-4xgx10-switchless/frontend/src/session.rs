@@ -27,6 +27,8 @@ struct Session {
     ids: Vec<u32>,
     /// ends[i] = byte length of the text of ids[..=i]
     ends: Vec<usize>,
+    /// Byte spans of added/special control tokens in `text` (1214 `_Prompt` spans).
+    special_spans: Vec<(usize, usize)>,
     prompt_len: usize,
     /// Prompt length in tokens (for vision sessions whose expanded ids do not have a 1:1 text byte map).
     prompt_ids_len: usize,
@@ -239,16 +241,21 @@ impl SessionTable {
                 continue;
             }
             let mut ends = Vec::with_capacity(ids.len());
+            let mut special_spans = Vec::new();
             let mut at = 0;
             for &x in &ids {
-                at += tok.token_bytes(x).len();
+                let next = at + tok.token_bytes(x).len();
+                if tok.is_added(x) {
+                    special_spans.push((at, next));
+                }
+                at = next;
                 ends.push(at);
             }
             if at != text.len() || tok.decode_bytes(&ids) != text.as_bytes() {
                 continue; // another tokenizer's ids
             }
             let prompt_ids_len = ids.len();
-            got.insert(id, Session { text: text.to_string(), ids, ends, prompt_len, prompt_ids_len, img_sigs: Vec::new(), busy: false, last_used, t_used });
+            got.insert(id, Session { text: text.to_string(), ids, ends, special_spans, prompt_len, prompt_ids_len, img_sigs: Vec::new(), busy: false, last_used, t_used });
         }
         if r.at != body.len() {
             return Err("a bad body".into());
@@ -267,16 +274,54 @@ impl SessionTable {
         id
     }
 
-    /// Choose the session and the token ids for a prompt. The chosen session is busy until
-    /// `finish` or `abandon`. Returns the plan and the sessions to RELEASE on the engine.
+    /// Clamp `shared` byte prefix so two prompts only reuse tokens where their special-token
+    /// spans also agree (preventing plain-BPE vs special-token mismatch on identical text).
+    fn clamp_shared_spans(mut shared: usize, a: &[(usize, usize)], b: &[(usize, usize)]) -> usize {
+        let n = a.len().max(b.len());
+        for i in 0..n {
+            match (a.get(i), b.get(i)) {
+                (Some(&(as_, ae)), Some(&(bs, be))) => {
+                    if as_ >= shared && bs >= shared {
+                        break;
+                    }
+                    if as_ != bs || ae != be {
+                        shared = shared.min(as_).min(bs);
+                        break;
+                    }
+                    if ae > shared {
+                        shared = as_;
+                        break;
+                    }
+                }
+                (Some(&(s, _)), None) | (None, Some(&(s, _))) => {
+                    if s < shared {
+                        shared = s;
+                    }
+                    break;
+                }
+                (None, None) => break,
+            }
+        }
+        shared
+    }
+
+    /// Choose the session and the token ids for a prompt (legacy global added-token matching).
     pub fn plan(&mut self, text: &str, tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
+        let spans = tok.added_spans(text);
+        self.plan_with_spans(text, &spans, tok, threads)
+    }
+
+    /// Choose the session and the token ids for a prompt with explicit 1214 `_Prompt` special spans.
+    /// Text outside `spans` is encoded as plain BPE so literal control tokens in code/diffs never corrupt IDs.
+    pub fn plan_with_spans(&mut self, text: &str, spans: &[(usize, usize)], tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
         self.clock += 1;
         let mut top: Option<(u64, usize)> = None;
         for (&id, s) in &self.sessions {
             if !s.img_sigs.is_empty() {
                 continue;
             }
-            let n = common_prefix(text.as_bytes(), s.text.as_bytes());
+            let raw = common_prefix(text.as_bytes(), s.text.as_bytes());
+            let n = Self::clamp_shared_spans(raw, spans, &s.special_spans);
             if n > 0 && top.map_or(true, |(_, bn)| n > bn) {
                 top = Some((id, n));
             }
@@ -290,9 +335,9 @@ impl SessionTable {
                 }
                 let s = &self.sessions[&sid];
                 // The last cut point within the shared text that is a token boundary of the session
-                // and an edge of an added token in the new text.
+                // and an edge of a special token in the new text.
                 let mut cut = (0, 0); // (byte position, ids before it)
-                for (a, e) in tok.added_spans(text) {
+                for &(a, e) in spans {
                     if a > shared {
                         break;
                     }
@@ -314,7 +359,12 @@ impl SessionTable {
                 (plan, cut.0)
             }
         };
-        plan.ids.extend(tok.encode_parallel(&text[cut..], threads));
+        let tail_spans: Vec<(usize, usize)> = spans
+            .iter()
+            .filter(|&&(a, _)| a >= cut)
+            .map(|&(a, e)| (a - cut, e - cut))
+            .collect();
+        plan.ids.extend(tok.encode_spans(&text[cut..], &tail_spans, threads));
         if let Some((sid, n)) = top {
             plan.matched = sid;
             plan.shared = n;
@@ -326,6 +376,7 @@ impl SessionTable {
             text: String::new(),
             ids: Vec::new(),
             ends: Vec::new(),
+            special_spans: Vec::new(),
             prompt_len: 0,
             prompt_ids_len: 0,
             img_sigs: Vec::new(),
@@ -342,12 +393,17 @@ impl SessionTable {
 
     /// Allocate an isolated fresh session with no prefix reuse (for opt-in d=2 loop requests).
     pub fn plan_fresh(&mut self, text: &str, tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
+        let spans = tok.added_spans(text);
+        self.plan_fresh_with_spans(text, &spans, tok, threads)
+    }
+
+    pub fn plan_fresh_with_spans(&mut self, text: &str, spans: &[(usize, usize)], tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
         self.clock += 1;
         let sid = self.new_id();
-        let ids = tok.encode_parallel(text, threads);
+        let ids = tok.encode_spans(text, spans, threads);
         let clock = self.clock;
         self.sessions.insert(sid, Session {
-            text: String::new(), ids: Vec::new(), ends: Vec::new(), prompt_len: 0, prompt_ids_len: 0,
+            text: String::new(), ids: Vec::new(), ends: Vec::new(), special_spans: Vec::new(), prompt_len: 0, prompt_ids_len: 0,
             img_sigs: Vec::new(), busy: true, last_used: clock, t_used: unix_now(),
         });
         let released = self.evict(sid);
@@ -437,6 +493,7 @@ impl SessionTable {
             text: String::new(),
             ids: Vec::new(),
             ends: Vec::new(),
+            special_spans: Vec::new(),
             prompt_len: 0,
             prompt_ids_len: 0,
             img_sigs: Vec::new(),
@@ -463,15 +520,21 @@ impl SessionTable {
             ids.extend_from_slice(generated);
         }
         let mut ends = Vec::with_capacity(ids.len());
+        let mut special_spans = Vec::new();
         let mut at = 0;
         for &id in &ids {
-            at += tok.token_bytes(id).len();
+            let next = at + tok.token_bytes(id).len();
+            if tok.is_added(id) {
+                special_spans.push((at, next));
+            }
+            at = next;
             ends.push(at);
         }
         debug_assert_eq!(at, text.len());
         s.text = text;
         s.ids = ids;
         s.ends = ends;
+        s.special_spans = special_spans;
         s.prompt_len = prompt_text.len();
         s.prompt_ids_len = prompt_ids.len();
         s.img_sigs.clear();
@@ -487,6 +550,7 @@ impl SessionTable {
         ids.extend_from_slice(generated);
         s.text.clear();
         s.ends.clear();
+        s.special_spans.clear();
         s.ids = ids;
         s.prompt_len = 0;
         s.prompt_ids_len = prompt_ids.len();
@@ -710,5 +774,66 @@ mod tests {
         let (pl_sb, _) = t.plan_images(&sys_a, &sig_sb);
         assert_eq!(pl_sb.base_session_id, pl_sa.session_id);
         assert_eq!(pl_sb.reused, 24, "must clamp right before the differing image span");
+    }
+
+    #[test]
+    fn literal_control_tokens_in_code_and_diffs_roundtrip_untouched() {
+        use crate::encoding::{encode_messages_with_spans, EncodeOptions, Encoding, ThinkingMode, DSML, THINK_END, THINK_START};
+        use serde_json::json;
+        let tok = Tokenizer::from_file("/home/user/dsgb10/ckpt-official/tokenizer.json")
+            .or_else(|_| Tokenizer::from_file(TOKENIZER));
+        let Ok(tok) = tok else { return };
+
+        let think_start_id = tok.token_id(THINK_START).unwrap();
+        let think_end_id = tok.token_id(THINK_END).unwrap();
+        let dsml_id = tok.token_id(DSML).unwrap();
+
+        let code_diff = "Fix this diff:\n```diff\n- for tag in (\"<think>\", \"</think>\", \"<｜DSML｜invoke>\"):\n+ for tag in (\"<think>\", \"</think>\", \"<｜DSML｜invoke>\", \"<｜DSML｜ calls>\"):\n```";
+        let msgs_t1 = vec![
+            json!({"role": "system", "content": "You are a precise coding assistant. Never mangle literal <think> or </think>."}),
+            json!({"role": "user", "content": code_diff}),
+        ];
+        let mut o = EncodeOptions::new(ThinkingMode::Thinking);
+        o.encoding = Encoding::V41_1017;
+        o.drop_thinking = false;
+        let (ep1, _) = encode_messages_with_spans(&msgs_t1, &o).unwrap();
+
+        let mut t = SessionTable::new(8, 1 << 20);
+        let (plan1, _) = t.plan_with_spans(&ep1.text, &ep1.special_spans, &tok, 2);
+
+        // Decoded bytes must round-trip identically.
+        assert_eq!(tok.decode(&plan1.ids), ep1.text);
+
+        // Only the final template `<think>` token should have id == think_start_id;
+        // ZERO occurrences of think_end_id or dsml_id anywhere in Turn 1 prompt!
+        assert_eq!(plan1.ids.iter().filter(|&&id| id == think_start_id).count(), 1);
+        assert_eq!(plan1.ids.iter().filter(|&&id| id == think_end_id).count(), 0);
+        assert_eq!(plan1.ids.iter().filter(|&&id| id == dsml_id).count(), 0);
+        assert_eq!(*plan1.ids.last().unwrap(), think_start_id);
+
+        // Simulate Turn 1 assistant generation containing literal BPE </think> in reasoning + real </think> + literal tags in answer.
+        let mut gen = Vec::new();
+        let mut cache = crate::tokenizer::Cache::default();
+        tok.encode_plain_with("Checking literal </think> and <｜DSML｜invoke>.", &mut cache, &mut gen);
+        gen.push(think_end_id);
+        tok.encode_plain_with("Done: kept <think>, </think>, <｜DSML｜invoke>.", &mut cache, &mut gen);
+        gen.push(tok.token_id("<｜end▁of▁sentence｜>").unwrap());
+        t.finish(plan1.session_id, &ep1.text, &plan1.ids, &gen, &tok);
+
+        // Turn 2: send Turn 1 assistant + new user message containing literal tags -> must reuse Turn 1 prefix in place!
+        let mut msgs_t2 = msgs_t1.clone();
+        msgs_t2.push(json!({
+            "role": "assistant",
+            "reasoning_content": "Checking literal </think> and <｜DSML｜invoke>.",
+            "content": "Done: kept <think>, </think>, <｜DSML｜invoke>."
+        }));
+        msgs_t2.push(json!({"role": "user", "content": "Now verify <｜DSML｜ parameter> too."}));
+        let (ep2, _) = encode_messages_with_spans(&msgs_t2, &o).unwrap();
+        let (plan2, _) = t.plan_with_spans(&ep2.text, &ep2.special_spans, &tok, 2);
+
+        assert_eq!(plan2.session_id, plan1.session_id, "Turn 2 should continue Turn 1 in place");
+        assert!(plan2.reused >= plan1.ids.len(), "Turn 2 must reuse at least all Turn 1 prompt tokens");
+        assert_eq!(tok.decode(&plan2.ids), ep2.text);
+        assert_eq!(plan2.ids.iter().filter(|&&id| id == dsml_id).count(), 0);
     }
 }

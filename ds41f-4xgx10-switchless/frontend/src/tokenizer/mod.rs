@@ -213,6 +213,7 @@ pub struct Tokenizer {
     added_raw: Trie,
     added_norm: Trie,
     special: Vec<bool>,
+    added: Vec<bool>,
     token_ids: HashMap<String, u32>,
 }
 
@@ -269,11 +270,13 @@ impl Tokenizer {
             token_ids.insert(s.clone(), id);
         }
         let mut special = vec![false; max_id + 1];
+        let mut added = vec![false; max_id + 1];
         let mut added_raw = Trie::new();
         let mut added_norm = Trie::new();
         for t in &j.added_tokens {
             id_bytes[t.id as usize] = t.content.as_bytes().to_vec().into_boxed_slice();
             special[t.id as usize] = t.special;
+            added[t.id as usize] = true;
             token_ids.insert(t.content.clone(), t.id);
             if t.normalized {
                 added_norm.insert(t.content.as_bytes(), t.id);
@@ -296,7 +299,7 @@ impl Tokenizer {
             let iab = *j.model.vocab.get(&ab).ok_or_else(|| format!("merge result {ab:?} not in vocab"))?;
             merges.entry(pair_key(ia, ib)).or_insert((rank as u32, iab));
         }
-        Ok(Tokenizer { merges, byte_ids, id_bytes, added_raw, added_norm, special, token_ids })
+        Ok(Tokenizer { merges, byte_ids, id_bytes, added_raw, added_norm, special, added, token_ids })
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -309,6 +312,10 @@ impl Tokenizer {
 
     pub fn is_special(&self, id: u32) -> bool {
         self.special.get(id as usize).copied().unwrap_or(false)
+    }
+
+    pub fn is_added(&self, id: u32) -> bool {
+        self.added.get(id as usize).copied().unwrap_or(false)
     }
 
     pub fn token_bytes(&self, id: u32) -> &[u8] {
@@ -334,6 +341,102 @@ impl Tokenizer {
             self.added_norm.split(seg, &mut emit, &mut |id| out_cell.borrow_mut().push(id));
         };
         self.added_raw.split(text, &mut plain, &mut |id| out_cell.borrow_mut().push(id));
+    }
+
+    /// Encode `text` as plain BPE only, never matching added/special tokens (1214 `_literal_tokenizer`).
+    pub fn encode_plain_with(&self, text: &str, cache: &mut Cache, out: &mut Vec<u32>) {
+        pretokenize(text, &mut |piece| self.bpe_piece(piece.as_bytes(), cache, out));
+    }
+
+    /// Encode plain BPE text on several threads, cutting only after `\n` before a non-whitespace ASCII byte.
+    pub fn encode_plain_parallel(&self, text: &str, threads: usize) -> Vec<u32> {
+        const CHUNK: usize = 1 << 16;
+        if text.len() < 2 * CHUNK || threads <= 1 {
+            let mut cache = Cache::default();
+            let mut out = Vec::with_capacity(text.len() / 3 + 16);
+            self.encode_plain_with(text, &mut cache, &mut out);
+            return out;
+        }
+        let target = (text.len() / threads).max(CHUNK);
+        let b = text.as_bytes();
+        let mut cuts = vec![0usize];
+        let mut pos = target;
+        while pos < b.len() {
+            let mut i = pos;
+            let mut found = None;
+            while i + 1 < b.len() {
+                if b[i] == b'\n' {
+                    let nb = b[i + 1];
+                    let ws = matches!(nb, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C) || nb >= 0x80;
+                    if !ws {
+                        found = Some(i + 1);
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            match found {
+                Some(c) => {
+                    cuts.push(c);
+                    pos = c + target;
+                }
+                None => break,
+            }
+        }
+        cuts.push(b.len());
+        let mut parts: Vec<Vec<u32>> = vec![Vec::new(); cuts.len() - 1];
+        std::thread::scope(|sc| {
+            for (k, part) in parts.iter_mut().enumerate() {
+                let slice = &text[cuts[k]..cuts[k + 1]];
+                sc.spawn(move || {
+                    let mut cache = Cache::default();
+                    part.reserve(slice.len() / 3 + 16);
+                    self.encode_plain_with(slice, &mut cache, part);
+                });
+            }
+        });
+        let total: usize = parts.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(total);
+        for p in parts {
+            out.extend(p);
+        }
+        out
+    }
+
+    /// Port of DeepSeek-V4.1-Flash-1214 `tokenize_prompt`: encode slices outside `spans` with plain BPE
+    /// (no added-token splitting) and map each explicit `(start, end)` special span to its single token id.
+    pub fn encode_spans(&self, text: &str, spans: &[(usize, usize)], threads: usize) -> Vec<u32> {
+        const CHUNK: usize = 1 << 16;
+        let mut cache = Cache::default();
+        let mut out = Vec::with_capacity(text.len() / 3 + 16);
+        let mut cursor = 0usize;
+        for &(start, end) in spans {
+            debug_assert!(start >= cursor && end >= start && end <= text.len());
+            if start > cursor {
+                let seg = &text[cursor..start];
+                if seg.len() >= 2 * CHUNK && threads > 1 {
+                    out.extend(self.encode_plain_parallel(seg, threads));
+                } else {
+                    self.encode_plain_with(seg, &mut cache, &mut out);
+                }
+            }
+            let tok = &text[start..end];
+            if let Some(id) = self.token_id(tok) {
+                out.push(id);
+            } else {
+                self.encode_plain_with(tok, &mut cache, &mut out);
+            }
+            cursor = end;
+        }
+        if cursor < text.len() {
+            let seg = &text[cursor..];
+            if seg.len() >= 2 * CHUNK && threads > 1 {
+                out.extend(self.encode_plain_parallel(seg, threads));
+            } else {
+                self.encode_plain_with(seg, &mut cache, &mut out);
+            }
+        }
+        out
     }
 
     /// Encode a long text on several threads. Cuts only where a piece boundary is certain:

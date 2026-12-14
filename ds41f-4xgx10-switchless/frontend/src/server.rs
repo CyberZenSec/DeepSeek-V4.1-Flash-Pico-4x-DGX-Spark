@@ -5,7 +5,7 @@
 //! matched to a session for prefix reuse, sent to rank 0, and the streamed ids are decoded, checked
 //! for stop strings and loops, and parsed into reasoning, content and tool calls.
 
-use crate::encoding::{api_tool_name, encode_messages, Delta, EncodeOptions, Encoding, StreamParser, ThinkingMode, ToolPrefill};
+use crate::encoding::{api_tool_name, encode_messages_with_spans, Delta, EncodeOptions, Encoding, StreamParser, ThinkingMode, ToolPrefill, DSML, EOS, THINK_END};
 use crate::engine::{EngineClient, Event as EngineEvent};
 use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
 use crate::guard::{LoopGuard, StopMatcher, LINE_WINDOW_TOKENS};
@@ -178,6 +178,8 @@ pub struct App {
     img_cache: Mutex<ImgCache>,
     sessions: Mutex<SessionTable>,
     think_end_id: Option<u32>,
+    dsml_id: Option<u32>,
+    eos_id: Option<u32>,
     counter: AtomicU64,
     /// TensorFold + vLLM-compat Prometheus counters & histograms (metrics.rs)
     pub metrics: crate::metrics::Metrics,
@@ -185,7 +187,9 @@ pub struct App {
 
 impl App {
     pub fn new(cfg: ServerConfig, tok: Arc<Tokenizer>, engine: EngineClient) -> Arc<App> {
-        let think_end_id = tok.token_id("</think>");
+        let think_end_id = tok.token_id(THINK_END);
+        let dsml_id = tok.token_id(DSML);
+        let eos_id = tok.token_id(EOS);
         let gate = Gate::new(cfg.hold);
         let image_rows = crate::vision::RowsInFlight::new(cfg.max_image_rows_in_flight);
         Arc::new(App {
@@ -197,6 +201,8 @@ impl App {
             img_cache: Mutex::new(ImgCache::new()),
             sessions: Mutex::new(SessionTable::new(256, 16 << 20)),
             think_end_id,
+            dsml_id,
+            eos_id,
             counter: AtomicU64::new(0),
             metrics: crate::metrics::Metrics::new(),
         })
@@ -427,6 +433,7 @@ async fn model_by_id(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): 
 /// What the request asks for, with the prompt rendered.
 pub struct Prepared {
     pub prompt: String,
+    pub special_spans: Vec<(usize, usize)>,
     pub mode: ThinkingMode,
     pub tools: bool,
     pub tool_prefill: ToolPrefill,
@@ -939,17 +946,17 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     let mut o = EncodeOptions::new(mode);
     o.reasoning_effort = Some(&budget);
     o.encoding = cfg.encoding;
-    let (mut prompt, images) = encode_messages(&messages, &o).map_err(|e| format!("cannot encode messages: {e}"))?;
+    let (mut encoded, images) = encode_messages_with_spans(&messages, &o).map_err(|e| format!("cannot encode messages: {e}"))?;
     if images.len() > crate::vision::MAX_IMAGES {
         return Err(format!("at most {} images per request", crate::vision::MAX_IMAGES));
     }
     // In Chat mode, prefill the DSML opening for forced tool_choice so compliance is deterministic.
     let tool_prefill = if mode == ThinkingMode::Chat && !tools.is_empty() {
         if let Some(name) = forced_name {
-            prompt.push_str(&format!("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"{name}\">\n"));
+            encoded.push_dsml_invoke_prefill(&name);
             ToolPrefill::Invoke(name)
         } else if force_required {
-            prompt.push_str("\n\n<｜DSML｜ calls>\n");
+            encoded.push_dsml_calls_prefill();
             ToolPrefill::Calls
         } else {
             ToolPrefill::None
@@ -957,6 +964,8 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     } else {
         ToolPrefill::None
     };
+    let prompt = encoded.text;
+    let special_spans = encoded.special_spans;
 
     // sampling and limits
     let cap = if cfg.max_tokens_cap == 0 { u32::MAX } else { cfg.max_tokens_cap };
@@ -1066,6 +1075,7 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     };
     Ok(Prepared {
         prompt,
+        special_spans,
         mode,
         tools: !tools.is_empty(),
         tool_prefill,
@@ -1332,7 +1342,10 @@ impl Gen {
                         let mut text = String::new();
                         self.dec.push(&self.app.tok, id, &mut text);
                         let (pass, hit) = self.stopper.push(&text);
-                        self.parser.push(&pass, out);
+                        let is_ctrl = Some(id) == self.app.think_end_id
+                            || Some(id) == self.app.dsml_id
+                            || Some(id) == self.app.eos_id;
+                        self.parser.push_marked(&pass, is_ctrl, out);
                         if hit {
                             self.stopped = Some(Finish::Stop);
                             self.app.engine.cancel(self.req_id);
@@ -1393,13 +1406,11 @@ impl Gen {
                                 self.dec.finish(&mut rest);
                                 if !rest.is_empty() {
                                     let (pass, _hit) = self.stopper.push(&rest);
-                                    self.parser.push(&pass, out);
+                                    self.parser.push_marked(&pass, false, out);
                                 }
-                                let wrap_text = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n</think>\n";
+                                let wrap_pre = "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n";
                                 let wrap_ids: Vec<u32> = if in_reas {
-                                    let pre_ids = self.app.tok.encode(
-                                        "\n\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n",
-                                    );
+                                    let pre_ids = self.app.tok.encode(wrap_pre);
                                     let nl_ids = self.app.tok.encode("\n");
                                     let mut v = Vec::with_capacity(pre_ids.len() + 1 + nl_ids.len());
                                     v.extend_from_slice(&pre_ids);
@@ -1424,7 +1435,9 @@ impl Gen {
                                     }
                                     self.kept = self.ids.len();
                                     if in_reas {
-                                        self.parser.push(wrap_text, out);
+                                        self.parser.push_marked(wrap_pre, false, out);
+                                        self.parser.push_marked(THINK_END, true, out);
+                                        self.parser.push_marked("\n", false, out);
                                     }
                                     let phase2_max = (extra_budget as usize).min(self.ctx_limit - total_len) as u32;
                                     let submit2 = Submit {
@@ -1588,10 +1601,12 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     let (plan, released, prediction) = {
         let app2 = app.clone();
         let text = p.prompt.clone();
+        let spans = p.special_spans.clone();
         let parts = p.prediction.clone();
         let p_loop = p.loop_mode;
         tokio::task::spawn_blocking(move || {
-            // copy drafts: the prediction's ids, its parts kept apart by an id the engine never drafts
+            // copy drafts: the prediction's ids (plain BPE so literal tags in code match!),
+            // its parts kept apart by an id the engine never drafts
             let mut pred: Vec<u32> = Vec::new();
             for part in &parts {
                 if pred.len() >= app2.cfg.prediction_max {
@@ -1600,14 +1615,14 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
                 if !pred.is_empty() {
                     pred.push(u32::MAX);
                 }
-                pred.extend(app2.tok.encode_parallel(part, app2.cfg.tokenize_threads));
+                pred.extend(app2.tok.encode_plain_parallel(part, app2.cfg.tokenize_threads));
             }
             pred.truncate(app2.cfg.prediction_max);
             let mut t = app2.sessions.lock().unwrap();
             let (plan, released) = if p_loop {
-                t.plan_fresh(&text, &app2.tok, app2.cfg.tokenize_threads)
+                t.plan_fresh_with_spans(&text, &spans, &app2.tok, app2.cfg.tokenize_threads)
             } else {
-                t.plan(&text, &app2.tok, app2.cfg.tokenize_threads)
+                t.plan_with_spans(&text, &spans, &app2.tok, app2.cfg.tokenize_threads)
             };
             (plan, released, pred)
         })
@@ -1673,6 +1688,8 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
     // where it starts (counts only); rank 0's "serve: req N restart:" line says what the engine found
     eprintln!("req {req_id} plan: {}", plan.describe(p.prompt.len()));
     log_max_tokens_trim(req_id, &p, ctx, plan.ids.len());
+    let mut parser = StreamParser::with_prefill(p.mode, p.tools, p.tool_prefill.clone());
+    parser.set_control_marks(p.stops.is_empty());
     Ok(Gen {
         app: app.clone(),
         _pass: pass,
@@ -1684,7 +1701,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
-        parser: StreamParser::with_prefill(p.mode, p.tools, p.tool_prefill.clone()),
+        parser,
         dec: StreamDecoder::default(),
         want_logprobs: p.logprobs,
         n_top_logprobs: p.top_logprobs,
@@ -1819,8 +1836,8 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         if crate::vision::is_request_error(&e) { bad(e) } else { ApiError(StatusCode::SERVICE_UNAVAILABLE, "server_error".into(), e) }
     })?;
     let raw_ids = {
-        let (app2, text) = (app.clone(), p.prompt.clone());
-        tokio::task::spawn_blocking(move || app2.tok.encode_parallel(&text, app2.cfg.tokenize_threads))
+        let (app2, text, spans) = (app.clone(), p.prompt.clone(), p.special_spans.clone());
+        tokio::task::spawn_blocking(move || app2.tok.encode_spans(&text, &spans, app2.cfg.tokenize_threads))
             .await
             .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "server_error".into(), e.to_string()))?
     };
@@ -1887,6 +1904,8 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         plan.reused
     );
     log_max_tokens_trim(req_id, &p, ctx, ids.len());
+    let mut parser = StreamParser::with_prefill(p.mode, p.tools, p.tool_prefill.clone());
+    parser.set_control_marks(p.stops.is_empty());
     Ok(Gen {
         app: app.clone(),
         _pass: pass,
@@ -1898,7 +1917,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
-        parser: StreamParser::with_prefill(p.mode, p.tools, p.tool_prefill.clone()),
+        parser,
         dec: StreamDecoder::default(),
         want_logprobs: p.logprobs,
         n_top_logprobs: p.top_logprobs,
@@ -2803,10 +2822,11 @@ pub(crate) mod tests {
         cfg.vision_addr = Some("127.0.0.1:18950".into());
         let image = json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}});
         let mut r = json!({"messages": [{"role": "user", "content": "hi"}]});
-        r["messages"][0]["content"] = json!(vec![image.clone(); 100]);
-        assert_eq!(prepare(&cfg, &r).unwrap().images.len(), 100);
-        r["messages"][0]["content"] = json!(vec![image; 101]);
-        assert_eq!(prepare(&cfg, &r).err().unwrap(), "at most 100 images per request");
+        let max_img = crate::vision::MAX_IMAGES;
+        r["messages"][0]["content"] = json!(vec![image.clone(); max_img]);
+        assert_eq!(prepare(&cfg, &r).unwrap().images.len(), max_img);
+        r["messages"][0]["content"] = json!(vec![image; max_img + 1]);
+        assert_eq!(prepare(&cfg, &r).err().unwrap(), format!("at most {max_img} images per request"));
     }
 
     #[test]

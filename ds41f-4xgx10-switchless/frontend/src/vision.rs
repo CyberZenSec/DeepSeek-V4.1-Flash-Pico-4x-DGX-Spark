@@ -398,7 +398,7 @@ pub(crate) mod tests {
         assert_eq!(rows_estimate(1, DEFAULT_MAX_IMAGE_ROWS), 1100);
         assert_eq!(rows_estimate(36, DEFAULT_MAX_IMAGE_ROWS), 39_600);
         assert_eq!(rows_estimate(37, DEFAULT_MAX_IMAGE_ROWS), 40_000);
-        assert_eq!(rows_estimate(100, usize::MAX), MAX_TOTAL_IMAGE_ROWS);
+        assert_eq!(rows_estimate(MAX_IMAGES, usize::MAX), MAX_TOTAL_IMAGE_ROWS);
         let b = RowsInFlight::new(10);
         let x = b.reserve(6).unwrap();
         assert_eq!(b.reserve(5).unwrap_err(), 6, "5 more do not fit: told what is in flight, and nothing is taken");
@@ -491,8 +491,8 @@ pub(crate) mod tests {
         assert_eq!(e, "cannot read the image: cannot identify image file");
         assert!(is_request_error(&e));
         // more than 100 images never reaches the encoder
-        let e = encode("127.0.0.1:1", &records(101), T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap_err();
-        assert_eq!(e, "at most 100 images per request");
+        let e = encode("127.0.0.1:1", &records(MAX_IMAGES + 1), T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap_err();
+        assert_eq!(e, format!("at most {MAX_IMAGES} images per request"));
         // a broken or absent encoder is not the request's fault
         let (addr, _enc) = fake_encoder(reply_with_rows(&[3, 3]), true).await;
         let e = encode(&addr, &records(1), T, DEFAULT_MAX_IMAGE_ROWS).await.unwrap_err();

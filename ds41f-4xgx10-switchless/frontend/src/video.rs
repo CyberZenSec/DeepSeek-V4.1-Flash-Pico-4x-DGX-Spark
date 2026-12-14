@@ -127,7 +127,7 @@ mod tests {
     fn sources_and_limits() {
         assert_eq!(record(&json!({"type":"video_url","video_url":"https://example.com/a.mp4"})).unwrap()["url"], "https://example.com/a.mp4");
         assert_eq!(record(&json!({"type":"video_url","video_url":{"url":"data:video/mp4;base64,AAAA","max_frames":3}})).unwrap()["max_frames"], 3);
-        for n in [json!(0), json!(101), json!(true), json!(1.5)] {
+        for n in [json!(0), json!(MAX_IMAGES + 1), json!(true), json!(1.5)] {
             assert!(record(&json!({"type":"video_url","video_url":{"url":"x","max_frames":n}})).is_err());
         }
         assert!(record(&json!({"type":"video_url"})).is_err());
@@ -192,7 +192,7 @@ mod tests {
         content.push(json!({"type": "text", "text": "what happens?"}));
         let mut r = json!({"messages": [{"role": "user", "content": content}]});
         expand(&mut r, Some(&addr)).await.unwrap();
-        assert_eq!(enc.await.unwrap()["frame_budget"], 70, "the clip may use the images the request has not used");
+        assert_eq!(enc.await.unwrap()["frame_budget"], MAX_IMAGES - 30, "the clip may use the images the request has not used");
         // every frame is an image part now, in the request's order: 32 frames, then the 30 images
         let records: Vec<Value> = r["messages"][0]["content"].as_array().unwrap().iter().filter(|p| p["type"] == "image_url").map(|p| p["image_url"].clone()).collect();
         assert_eq!(records.len(), 62);

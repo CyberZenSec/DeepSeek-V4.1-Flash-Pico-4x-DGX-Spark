@@ -34,6 +34,120 @@ const TASK_TOKENS: [(&str, &str); 6] = [
     ("read_url", "<｜read_url｜>"),
 ];
 
+/// DeepSeek-V4.1-Flash-1214 `_GROUNDING_TOKENS`: the eight grounding markers that may be generated
+/// and passed back inside assistant messages and retain their added-token IDs.
+const GROUNDING_TOKENS: [&str; 8] = [
+    "<｜/polygon｜>",
+    "<｜polygon｜>",
+    "<｜/point｜>",
+    "<｜point｜>",
+    "<｜/box｜>",
+    "<｜box｜>",
+    "<｜/ref｜>",
+    "<｜ref｜>",
+];
+
+/// Port of DeepSeek-V4.1-Flash-1214 `_Prompt`: rendered prompt text paired with the exact byte spans
+/// of template-emitted control tokens (plus assistant grounding markers). Any same-named text outside
+/// `special_spans` (such as literal `<think>`, `</think>`, or `<｜DSML｜invoke>` in user prompts,
+/// code blocks, diffs, or tool outputs) is encoded as plain BPE text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EncodedPrompt {
+    pub text: String,
+    pub special_spans: Vec<(usize, usize)>,
+}
+
+impl EncodedPrompt {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_plain(&mut self, s: &str) {
+        self.text.push_str(s);
+    }
+
+    pub fn push_special(&mut self, tok: &str) {
+        if tok.is_empty() {
+            return;
+        }
+        let start = self.text.len();
+        self.text.push_str(tok);
+        let end = self.text.len();
+        self.special_spans.push((start, end));
+    }
+
+    pub fn extend_prompt(&mut self, other: EncodedPrompt) {
+        let off = self.text.len();
+        self.text.push_str(&other.text);
+        for (a, b) in other.special_spans {
+            self.special_spans.push((a + off, b + off));
+        }
+    }
+
+    /// Push user/tool text that has already passed `validate_no_image_sp_tokens`, so any
+    /// `IMAGE_PLACEHOLDER` inside it was inserted by `process_image_blocks` and is a real special span.
+    pub fn push_user_text(&mut self, s: &str) {
+        let mut cur = 0;
+        while let Some(rel) = s[cur..].find(IMAGE_PLACEHOLDER) {
+            let at = cur + rel;
+            if at > cur {
+                self.push_plain(&s[cur..at]);
+            }
+            self.push_special(IMAGE_PLACEHOLDER);
+            cur = at + IMAGE_PLACEHOLDER.len();
+        }
+        if cur < s.len() {
+            self.push_plain(&s[cur..]);
+        }
+    }
+
+    /// Port of 1214 `_assistant_content`: plain text except for the 8 grounding tokens.
+    pub fn push_assistant_content(&mut self, s: &str) {
+        let mut cur = 0;
+        while cur < s.len() {
+            let mut best: Option<(usize, &str)> = None;
+            for tok in GROUNDING_TOKENS {
+                if let Some(rel) = s[cur..].find(tok) {
+                    let at = cur + rel;
+                    if best.map_or(true, |(ba, _)| at < ba) {
+                        best = Some((at, tok));
+                    }
+                }
+            }
+            match best {
+                Some((at, tok)) => {
+                    if at > cur {
+                        self.push_plain(&s[cur..at]);
+                    }
+                    self.push_special(tok);
+                    cur = at + tok.len();
+                }
+                None => {
+                    self.push_plain(&s[cur..]);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Append Chat-mode forced `tool_choice` DSML opening (`<｜DSML｜ calls>\n`) with special DSML span.
+    pub fn push_dsml_calls_prefill(&mut self) {
+        self.push_plain("\n\n<");
+        self.push_special(DSML);
+        self.push_plain(" calls>\n");
+    }
+
+    /// Append Chat-mode forced `tool_choice` DSML invoke opening with special DSML spans.
+    pub fn push_dsml_invoke_prefill(&mut self, name: &str) {
+        self.push_dsml_calls_prefill();
+        self.push_plain("<");
+        self.push_special(DSML);
+        self.push_plain(" invoke name=\"");
+        self.push_plain(name);
+        self.push_plain("\">\n");
+    }
+}
+
 /// encoding.py's REASONING_EFFORT_MAPPINGS and default.
 pub const EFFORT_NAMES: [(&str, i64); 4] = [("low", 25), ("high", 50), ("xhigh", 75), ("max", 100)];
 /// DeepSeek-V4.1-Flash-1017's encoding.py: no "xhigh", and each name one step up.
@@ -625,41 +739,51 @@ fn render_reasoning_effort(index: usize, mode: ThinkingMode, effort: Option<&Val
     }
 }
 
-fn render_tools(tools: &[Value]) -> String {
+fn render_tools(tools: &[Value]) -> EncodedPrompt {
     let schemas: Vec<String> = tools.iter().map(to_json).collect();
-    let d = DSML;
     let b = TOOL_CALLS_BLOCK;
     let c = TOOL_CALL_TAG;
     let p = TOOL_PARAM_TAG;
-    format!(
-        "## Tools
-
-You have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<{d}{b}>\" block like the following:
-
-<{d}{b}>
-<{d}{c} name=\"$TOOL_NAME\">
-<{d}{p} name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</{d}{p}>
-...
-</{d}{c}>
-<{d}{c} name=\"$TOOL_NAME2\">
-...
-</{d}{c}>
-</{d}{b}>
-
-String parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.
-
-If thinking_mode is enabled (triggered by {THINK_START}), you MUST output your complete reasoning inside {THINK_START}...{THINK_END} BEFORE any tool calls or final response.
-
-Otherwise, output directly after {THINK_END} with tool calls or final response.
-
-### Available Tool Schemas
-
-{}
-
-You MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.
-",
-        schemas.join("\n")
-    )
+    let mut out = EncodedPrompt::new();
+    out.push_plain("## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<");
+    out.push_special(DSML);
+    out.push_plain(b);
+    out.push_plain(">\" block like the following:\n\n<");
+    out.push_special(DSML);
+    out.push_plain(b);
+    out.push_plain(">\n<");
+    out.push_special(DSML);
+    out.push_plain(c);
+    out.push_plain(" name=\"$TOOL_NAME\">\n<");
+    out.push_special(DSML);
+    out.push_plain(p);
+    out.push_plain(" name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</");
+    out.push_special(DSML);
+    out.push_plain(p);
+    out.push_plain(">\n...\n</");
+    out.push_special(DSML);
+    out.push_plain(c);
+    out.push_plain(">\n<");
+    out.push_special(DSML);
+    out.push_plain(c);
+    out.push_plain(" name=\"$TOOL_NAME2\">\n...\n</");
+    out.push_special(DSML);
+    out.push_plain(c);
+    out.push_plain(">\n</");
+    out.push_special(DSML);
+    out.push_plain(b);
+    out.push_plain(">\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by ");
+    out.push_special(THINK_START);
+    out.push_plain("), you MUST output your complete reasoning inside ");
+    out.push_special(THINK_START);
+    out.push_plain("...");
+    out.push_special(THINK_END);
+    out.push_plain(" BEFORE any tool calls or final response.\n\nOtherwise, output directly after ");
+    out.push_special(THINK_END);
+    out.push_plain(" with tool calls or final response.\n\n### Available Tool Schemas\n\n");
+    out.push_plain(&schemas.join("\n"));
+    out.push_plain("\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n");
+    out
 }
 
 /// json.loads, or None where Python raises.
@@ -667,8 +791,8 @@ fn py_json_loads(s: &str) -> Option<Value> {
     crate::pyjson::loads(s)
 }
 
-/// encoding.py encode_arguments_to_dsml.
-fn encode_arguments_to_dsml(arguments: &Value) -> String {
+/// encoding.py encode_arguments_to_dsml (1214 `_Prompt` spans).
+fn encode_arguments_to_dsml_prompt(arguments: &Value) -> EncodedPrompt {
     let mut args = arguments.clone();
     if !args.is_object() {
         for _ in 0..2 {
@@ -684,31 +808,65 @@ fn encode_arguments_to_dsml(arguments: &Value) -> String {
             args = json!({"arguments": arguments.clone()});
         }
     }
-    let mut out = Vec::new();
-    for (k, v) in args.as_object().unwrap() {
+    let mut out = EncodedPrompt::new();
+    for (idx, (k, v)) in args.as_object().unwrap().iter().enumerate() {
+        if idx > 0 {
+            out.push_plain("\n");
+        }
         let (is_str, value) = match v {
             Value::String(s) => ("true", s.clone()),
             other => ("false", to_json(other)),
         };
-        out.push(format!("<{DSML}{TOOL_PARAM_TAG} name=\"{k}\" string=\"{is_str}\">{value}</{DSML}{TOOL_PARAM_TAG}>"));
+        out.push_plain("<");
+        out.push_special(DSML);
+        out.push_plain(TOOL_PARAM_TAG);
+        out.push_plain(" name=\"");
+        out.push_assistant_content(k);
+        out.push_plain("\" string=\"");
+        out.push_plain(is_str);
+        out.push_plain("\">");
+        out.push_assistant_content(&value);
+        out.push_plain("</");
+        out.push_special(DSML);
+        out.push_plain(TOOL_PARAM_TAG);
+        out.push_plain(">");
     }
-    out.join("\n")
+    out
+}
+
+fn render_tool_calls_prompt(calls: &[(Value, Value)]) -> EncodedPrompt {
+    let mut out = EncodedPrompt::new();
+    out.push_plain("\n\n<");
+    out.push_special(DSML);
+    out.push_plain(TOOL_CALLS_BLOCK);
+    out.push_plain(">\n");
+    for (idx, (name, args)) in calls.iter().enumerate() {
+        if idx > 0 {
+            out.push_plain("\n");
+        }
+        out.push_plain("<");
+        out.push_special(DSML);
+        out.push_plain(TOOL_CALL_TAG);
+        out.push_plain(" name=\"");
+        out.push_plain(&py_str(name));
+        out.push_plain("\">\n");
+        out.extend_prompt(encode_arguments_to_dsml_prompt(args));
+        out.push_plain("\n</");
+        out.push_special(DSML);
+        out.push_plain(TOOL_CALL_TAG);
+        out.push_plain(">");
+    }
+    out.push_plain("\n</");
+    out.push_special(DSML);
+    out.push_plain(TOOL_CALLS_BLOCK);
+    out.push_plain(">");
+    out
 }
 
 /// The tool-call block of an assistant message, from (name, arguments) pairs in the OpenAI form
 /// (arguments a JSON string or an object): `\n\n<｜DSML｜ calls>...</｜DSML｜ calls>`.
 pub fn render_tool_calls(calls: &[(Value, Value)]) -> String {
-    let list: Vec<String> = calls
-        .iter()
-        .map(|(name, args)| {
-            format!(
-                "<{DSML}{TOOL_CALL_TAG} name=\"{}\">\n{}\n</{DSML}{TOOL_CALL_TAG}>",
-                py_str(name),
-                encode_arguments_to_dsml(args)
-            )
-        })
-        .collect();
-    format!("\n\n<{DSML}{TOOL_CALLS_BLOCK}>\n{}\n</{DSML}{TOOL_CALLS_BLOCK}>", list.join("\n"))
+    render_tool_calls_prompt(calls).text
 }
 
 /// encoding.py find_last_user_index (mid-conversation system messages count as user). Under 1017 a
@@ -748,7 +906,7 @@ fn render_message(
     drop_thinking: bool,
     effort: Option<&Value>,
     enc: Encoding,
-) -> Result<String, EncodeError> {
+) -> Result<EncodedPrompt, EncodeError> {
     let msg = &messages[index];
     let last_user = find_last_user_index(messages, enc)?;
     let r = role(msg);
@@ -762,29 +920,29 @@ fn render_message(
     let wo_eos = truthy(get(msg, "wo_eos"));
 
     let effort_prompt = render_reasoning_effort(index, mode, effort, enc)?;
-    let mut prompt = String::new();
+    let mut prompt = EncodedPrompt::new();
     if index == 0 && (!effort_prompt.is_empty() || r == Some("system")) {
-        prompt.push_str(SYSTEM_SP);
+        prompt.push_special(SYSTEM_SP);
     }
-    prompt.push_str(&effort_prompt);
+    prompt.push_plain(&effort_prompt);
 
     match r {
         Some("system") => {
             if index > 0 {
-                prompt.push_str(SYSTEM_SP);
+                prompt.push_special(SYSTEM_SP);
             }
-            prompt.push_str(&or_empty(content));
+            prompt.push_plain(&or_empty(content));
             if let Some(t) = &tools {
-                prompt.push_str("\n\n");
-                prompt.push_str(&render_tools(t));
+                prompt.push_plain("\n\n");
+                prompt.extend_prompt(render_tools(t));
             }
             if truthy(get(msg, "response_format")) {
-                prompt.push_str("\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n");
-                prompt.push_str(&to_json(get(msg, "response_format").unwrap()));
+                prompt.push_plain("\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n");
+                prompt.push_plain(&to_json(get(msg, "response_format").unwrap()));
             }
         }
         Some("user") => {
-            prompt.push_str(USER_SP);
+            prompt.push_special(USER_SP);
             if truthy(get(msg, "content_blocks")) {
                 let blocks = get(msg, "content_blocks").unwrap().as_array().ok_or_else(|| err("content_blocks must be a list"))?;
                 let mut parts = Vec::new();
@@ -826,46 +984,47 @@ fn render_message(
                         _ => parts.push(format!("[Unsupported {}]", py_str(get(b, "type").unwrap_or(&Value::Null)))),
                     }
                 }
-                prompt.push_str(&parts.join("\n\n"));
+                prompt.push_user_text(&parts.join("\n\n"));
             } else {
                 // `prompt += content or ""`: concatenation, so only a string will do.
                 match content {
-                    Some(Value::String(s)) => prompt.push_str(s),
+                    Some(Value::String(s)) => prompt.push_user_text(s),
                     c if !truthy(c) => {}
                     _ => return Err(err("TypeError: user content must be a string")),
                 }
             }
         }
         Some("latest_reminder") => {
-            prompt.push_str(LATEST_REMINDER_SP);
-            prompt.push_str(&py_str(content.unwrap_or(&Value::Null)));
+            prompt.push_special(LATEST_REMINDER_SP);
+            prompt.push_plain(&py_str(content.unwrap_or(&Value::Null)));
         }
         Some("tool") => {
             return Err(err("deepseek_v41 merges tool messages into user; please preprocess with merge_tool_messages()"))
         }
         Some("assistant") => {
             let tc_content = match &tool_calls {
-                Some(tcs) => render_tool_calls(tcs),
-                None => String::new(),
+                Some(tcs) => Some(render_tool_calls_prompt(tcs)),
+                None => None,
             };
             let summary = or_empty(content);
             let rc = or_empty(get(msg, "reasoning_content"));
             let prev_has_task = index >= 1 && is_task_set(&messages[index - 1]);
-            let mut thinking_part = String::new();
             if mode == ThinkingMode::Thinking && !prev_has_task {
                 let after_last_user = match last_user {
                     Some(lu) => index > lu,
                     None => true,
                 };
                 if !drop_thinking || after_last_user {
-                    thinking_part = format!("{rc}{THINK_END}");
+                    prompt.push_assistant_content(&rc);
+                    prompt.push_special(THINK_END);
                 }
             }
-            prompt.push_str(&thinking_part);
-            prompt.push_str(&summary);
-            prompt.push_str(&tc_content);
+            prompt.push_assistant_content(&summary);
+            if let Some(tc) = tc_content {
+                prompt.extend_prompt(tc);
+            }
             if !wo_eos {
-                prompt.push_str(EOS);
+                prompt.push_special(EOS);
             }
         }
         other => return Err(err(format!("Unknown role: {}", other.map_or("None".to_string(), |s| s.to_string())))),
@@ -880,24 +1039,24 @@ fn render_message(
         let t = task.as_str().and_then(|t| TASK_TOKENS.iter().find(|(n, _)| *n == t));
         let (name, tok) = t.ok_or_else(|| err(format!("Invalid task: '{}'", py_str(task))))?;
         if *name != "action" {
-            prompt.push_str(tok);
+            prompt.push_special(tok);
         } else {
-            prompt.push_str(ASSISTANT_SP);
-            prompt.push_str(if mode != ThinkingMode::Thinking { THINK_END } else { THINK_START });
-            prompt.push_str(tok);
+            prompt.push_special(ASSISTANT_SP);
+            prompt.push_special(if mode != ThinkingMode::Thinking { THINK_END } else { THINK_START });
+            prompt.push_special(tok);
         }
     } else if r == Some("user") || (r == Some("system") && index > 0) {
-        prompt.push_str(ASSISTANT_SP);
+        prompt.push_special(ASSISTANT_SP);
         let at_or_after_last_user = match last_user {
             Some(lu) => index >= lu,
             None => true,
         };
         if !drop_thinking && mode == ThinkingMode::Thinking {
-            prompt.push_str(THINK_START);
+            prompt.push_special(THINK_START);
         } else if drop_thinking && mode == ThinkingMode::Thinking && at_or_after_last_user {
-            prompt.push_str(THINK_START);
+            prompt.push_special(THINK_START);
         } else {
-            prompt.push_str(THINK_END);
+            prompt.push_special(THINK_END);
         }
     }
     Ok(prompt)
@@ -927,7 +1086,7 @@ fn drop_thinking_messages(messages: &[Value], enc: Encoding) -> Result<Vec<Value
 
 /// encoding.py _encode_messages_text. V4.1's merges the tool messages and sorts the results here;
 /// 1017's gets them merged and sorted (encode_messages).
-fn encode_messages_text(messages: &[Value], o: &EncodeOptions, context: &[Value]) -> Result<String, EncodeError> {
+fn encode_messages_text(messages: &[Value], o: &EncodeOptions, context: &[Value]) -> Result<EncodedPrompt, EncodeError> {
     let enc = o.encoding;
     let (messages, context): (Vec<Value>, Vec<Value>) = if enc == Encoding::V41 {
         let merged = merge_tool_messages(messages, enc);
@@ -947,7 +1106,10 @@ fn encode_messages_text(messages: &[Value], o: &EncodeOptions, context: &[Value]
     };
     let mut full: Vec<Value> = context.iter().cloned().chain(messages.iter().cloned()).collect();
 
-    let mut prompt = if o.add_default_bos_token && context.is_empty() { BOS.to_string() } else { String::new() };
+    let mut prompt = EncodedPrompt::new();
+    if o.add_default_bos_token && context.is_empty() {
+        prompt.push_special(BOS);
+    }
     let effective_drop = o.drop_thinking && !full.iter().any(|m| truthy(get(m, "tools")));
     // Signed, as in Python: with odd roles in the context the count can come out negative (nothing
     // is rendered then).
@@ -963,13 +1125,13 @@ fn encode_messages_text(messages: &[Value], o: &EncodeOptions, context: &[Value]
         if i < 0 || i as usize >= full.len() {
             return Err(err("IndexError: message index out of range"));
         }
-        prompt.push_str(&render_message(i as usize, &full, o.thinking_mode, effective_drop, o.reasoning_effort, enc)?);
+        prompt.extend_prompt(render_message(i as usize, &full, o.thinking_mode, effective_drop, o.reasoning_effort, enc)?);
     }
     Ok(prompt)
 }
 
-/// encoding.py encode_messages (text): the prompt string, plus the image records it found.
-pub fn encode_messages(messages: &[Value], o: &EncodeOptions) -> Result<(String, Vec<Value>), EncodeError> {
+/// encoding.py encode_messages (1214 `_Prompt` with exact special-token spans) + image records.
+pub fn encode_messages_with_spans(messages: &[Value], o: &EncodeOptions) -> Result<(EncodedPrompt, Vec<Value>), EncodeError> {
     if o.encoding == Encoding::V41_1017 {
         // validated before the merge, which can drop a tool message's own fields; the images are
         // collected once the tool results are in their final order
@@ -993,6 +1155,12 @@ pub fn encode_messages(messages: &[Value], o: &EncodeOptions) -> Result<(String,
     let (processed, images) = process_image_messages(messages)?;
     let prompt = encode_messages_text(&processed, o, &context)?;
     Ok((prompt, images))
+}
+
+/// encoding.py encode_messages (text): the prompt string, plus the image records it found.
+pub fn encode_messages(messages: &[Value], o: &EncodeOptions) -> Result<(String, Vec<Value>), EncodeError> {
+    let (p, images) = encode_messages_with_spans(messages, o)?;
+    Ok((p.text, images))
 }
 
 // ------------------------------------------------------------------ parsing model output
@@ -1485,6 +1653,8 @@ pub struct StreamParser {
     streamed_params: Vec<String>,
     cur_param_name: String,
     cur_param_flag: String,
+    enforce_control: bool,
+    control_marks: Vec<usize>,
     pub saw_eos: bool,
 }
 
@@ -1509,6 +1679,8 @@ impl StreamParser {
                 streamed_params: Vec::new(),
                 cur_param_name: String::new(),
                 cur_param_flag: String::new(),
+                enforce_control: false,
+                control_marks: Vec::new(),
                 phase: Phase::ExpectCall,
                 buf: ">\n".into(),
                 pos: 0,
@@ -1526,6 +1698,8 @@ impl StreamParser {
                 streamed_params: Vec::new(),
                 cur_param_name: String::new(),
                 cur_param_flag: String::new(),
+                enforce_control: false,
+                control_marks: Vec::new(),
                 phase: Phase::AfterParam,
                 buf: ">\n".into(),
                 pos: 0,
@@ -1543,6 +1717,8 @@ impl StreamParser {
                 streamed_params: Vec::new(),
                 cur_param_name: String::new(),
                 cur_param_flag: String::new(),
+                enforce_control: false,
+                control_marks: Vec::new(),
                 phase: if mode == ThinkingMode::Thinking {
                     Phase::Reasoning
                 } else if tools {
@@ -1566,6 +1742,14 @@ impl StreamParser {
         self.stream_tools = on;
     }
 
+    /// When enabled, only control tokens pushed with `is_control = true` (real `</think>`,
+    /// `｜DSML｜`, and `<｜end▁of▁sentence｜>` token IDs) may trigger parser state transitions.
+    /// Plain BPE occurrences of `</think>` or `<｜DSML｜...>` in reasoning, code, or tool arguments
+    /// pass through untouched.
+    pub fn set_control_marks(&mut self, on: bool) {
+        self.enforce_control = on;
+    }
+
     pub fn tool_calls_seen(&self) -> usize {
         self.calls + usize::from(self.streaming_call.is_some())
     }
@@ -1575,8 +1759,15 @@ impl StreamParser {
     }
 
     pub fn push(&mut self, text: &str, out: &mut Vec<Delta>) {
+        self.push_marked(text, true, out);
+    }
+
+    pub fn push_marked(&mut self, text: &str, is_control: bool, out: &mut Vec<Delta>) {
         if self.phase == Phase::Done {
             return;
+        }
+        if is_control && !text.is_empty() {
+            self.control_marks.push(self.buf.len());
         }
         self.buf.push_str(text);
         self.advance(out, false);
@@ -1648,10 +1839,31 @@ impl StreamParser {
         best
     }
 
-    /// Earliest DSML calls opening tag in `s`, returning `(byte_offset, tag_len)`.
-    fn find_tc_start(s: &str) -> Option<(usize, usize)> {
-        let a = s.find(TC_START_TAG).map(|p| (p, TC_START_TAG.len()));
-        let b = s.find(TC_START_ALT).map(|p| (p, TC_START_ALT.len()));
+    /// Find earliest `pat` in `self.buf[from..]` whose control token (either `DSML` inside `pat`
+    /// or offset 0 for `THINK_END`/`EOS`) matches a real control token mark when `enforce_control` is set.
+    fn find_marked(&self, from: usize, pat: &str) -> Option<usize> {
+        if !self.enforce_control {
+            return self.buf[from..].find(pat).map(|rel| from + rel);
+        }
+        let mark_off = pat.find(DSML).unwrap_or(0);
+        let mut cur = from;
+        while let Some(rel) = self.buf[cur..].find(pat) {
+            let p = cur + rel;
+            if self.control_marks.binary_search(&(p + mark_off)).is_ok() {
+                return Some(p);
+            }
+            cur = p + 1;
+            while cur < self.buf.len() && !self.buf.is_char_boundary(cur) {
+                cur += 1;
+            }
+        }
+        None
+    }
+
+    /// Earliest DSML calls opening tag in `self.buf`, returning `(byte_offset, tag_len)`.
+    fn find_tc_start(&self) -> Option<(usize, usize)> {
+        let a = self.find_marked(0, TC_START_TAG).map(|p| (p, TC_START_TAG.len()));
+        let b = self.find_marked(0, TC_START_ALT).map(|p| (p, TC_START_ALT.len()));
         match (a, b) {
             (Some(x), Some(y)) => Some(if x.0 <= y.0 { x } else { y }),
             (Some(x), None) => Some(x),
@@ -1665,8 +1877,7 @@ impl StreamParser {
         let from = self.scan.max(self.pos);
         let mut best: Option<(usize, &'static str)> = None;
         for s in stops {
-            if let Some(p) = self.buf[from..].find(s) {
-                let p = from + p;
+            if let Some(p) = self.find_marked(from, s) {
                 if best.map_or(true, |(bp, _)| p < bp) {
                     best = Some((p, s));
                 }
@@ -1686,6 +1897,14 @@ impl StreamParser {
     /// Consume up to `end` (exclusive) of the buffer and reset the parse position.
     fn consume(&mut self, end: usize) {
         self.buf.drain(..end);
+        self.control_marks.retain_mut(|m| {
+            if *m >= end {
+                *m -= end;
+                true
+            } else {
+                false
+            }
+        });
         self.pos = 0;
         self.scan = 0;
     }
@@ -1693,6 +1912,7 @@ impl StreamParser {
     fn fail(&mut self, out: &mut Vec<Delta>) {
         let raw = self.unparsed(&self.buf);
         self.buf.clear();
+        self.control_marks.clear();
         self.pos = 0;
         self.scan = 0;
         self.phase = Phase::Raw;
@@ -1710,8 +1930,8 @@ impl StreamParser {
         loop {
             match self.phase {
                 Phase::Reasoning => {
-                    let end = self.buf.find(THINK_END);
-                    let eos = self.buf.find(EOS);
+                    let end = self.find_marked(0, THINK_END);
+                    let eos = self.find_marked(0, EOS);
                     if let Some(e) = eos.filter(|&e| end.map_or(true, |t| e < t)) {
                         if e > 0 {
                             out.push(Delta::Reasoning(self.buf[..e].to_string()));
@@ -1738,8 +1958,8 @@ impl StreamParser {
                     return;
                 }
                 Phase::Content | Phase::Raw => {
-                    let eos = self.buf.find(EOS);
-                    let tc = if self.phase == Phase::Content { Self::find_tc_start(&self.buf) } else { None };
+                    let eos = self.find_marked(0, EOS);
+                    let tc = if self.phase == Phase::Content { self.find_tc_start() } else { None };
                     if let Some(e) = eos.filter(|&e| tc.map_or(true, |(t, _)| e < t)) {
                         if e > 0 {
                             out.push(Delta::Content(self.buf[..e].to_string()));
@@ -1936,7 +2156,7 @@ impl StreamParser {
                 }
                 Phase::ParamStreamStr => {
                     let idx = self.streaming_call.unwrap();
-                    if let Some(p) = self.buf.find(PARAM_END_FULL) {
+                    if let Some(p) = self.find_marked(0, PARAM_END_FULL) {
                         let mut frag = escape_json_str_inner(&self.buf[..p]);
                         frag.push('"');
                         out.push(Delta::ToolCallArgs(idx, frag));
@@ -1944,7 +2164,7 @@ impl StreamParser {
                         self.phase = Phase::AfterParam;
                         continue;
                     }
-                    if let Some(p) = self.buf.find(PARAM_END) {
+                    if let Some(p) = self.find_marked(0, PARAM_END) {
                         let val_end = self.buf[..p].trim_end_matches(py_isspace).strip_suffix('<').map_or(p, |v| v.len());
                         let mut frag = escape_json_str_inner(&self.buf[..val_end]);
                         frag.push('"');
@@ -1963,7 +2183,7 @@ impl StreamParser {
                 }
                 Phase::ParamBufRaw => {
                     let idx = self.streaming_call.unwrap();
-                    if let Some(p) = self.buf.find(PARAM_END_FULL) {
+                    if let Some(p) = self.find_marked(0, PARAM_END_FULL) {
                         let val = sanitize_dsml_param_value(&self.buf[..p], &self.cur_param_flag);
                         let comma = if self.streamed_params.is_empty() { "" } else { ", " };
                         let pname = std::mem::take(&mut self.cur_param_name);
@@ -1973,7 +2193,7 @@ impl StreamParser {
                         self.phase = Phase::AfterParam;
                         continue;
                     }
-                    if let Some(p) = self.buf.find(PARAM_END) {
+                    if let Some(p) = self.find_marked(0, PARAM_END) {
                         let raw = self.buf[..p].trim_end_matches(py_isspace).strip_suffix('<').unwrap_or(&self.buf[..p]);
                         let val = sanitize_dsml_param_value(raw, &self.cur_param_flag);
                         let comma = if self.streamed_params.is_empty() { "" } else { ", " };
@@ -2392,5 +2612,129 @@ mod tests {
                 assert_eq!(run(text, &lens), ref_out, "random chunking trial {trial} mismatch on corpus {ci}");
             }
         }
+    }
+
+    #[test]
+    fn literal_control_tokens_protected_in_prompt() {
+        let user_code = "Write strip_tags(s) removing \"<think>\", \"</think>\", \"<｜DSML｜invoke>\", \"<｜DSML｜ calls>\", and \"<｜User｜>\".\n```diff\n- <think>old</think>\n+ <｜DSML｜ parameter name=\"x\">ok</｜DSML｜ parameter>\n```";
+        let tool_diff = "diff --git a/a.py b/a.py\n- return \"<think>\"\n+ return \"</think><｜DSML｜invoke>\"";
+        let msgs = vec![
+            json!({"role": "system", "content": "Literal <think></think> and <｜DSML｜ calls> in system instructions."}),
+            json!({"role": "user", "content": user_code}),
+            json!({
+                "role": "assistant",
+                "reasoning_content": "Inspecting literal </think> and <｜ref｜>box1<｜/ref｜>.",
+                "content": "Calling tool for <think> tag and <｜ref｜>target<｜/ref｜>.",
+                "tool_calls": [{"type": "function", "function": {"name": "read_diff", "arguments": "{\"pat\": \"<think></think><｜DSML｜invoke>\"}"}}],
+            }),
+            json!({"role": "tool", "tool_call_id": "call_1", "content": tool_diff}),
+            json!({"role": "user", "content": "Apply fix for <｜end▁of▁sentence｜> and <｜ref｜>not_grounding<｜/ref｜>."}),
+        ];
+        let mut o = EncodeOptions::new(ThinkingMode::Thinking);
+        o.encoding = Encoding::V41_1017;
+        o.drop_thinking = false;
+        let (ep, imgs) = encode_messages_with_spans(&msgs, &o).unwrap();
+        assert!(imgs.is_empty());
+
+        // Special spans must be strictly sorted, non-overlapping, and in bounds.
+        let mut prev_end = 0;
+        for &(a, b) in &ep.special_spans {
+            assert!(a >= prev_end && b > a && b <= ep.text.len(), "bad span ({a},{b})");
+            prev_end = b;
+        }
+
+        // Helper: verify no special span overlaps the given literal substring occurrence.
+        let assert_plain = |needle: &str| {
+            let pos = ep.text.find(needle).unwrap_or_else(|| panic!("missing literal {needle:?}"));
+            let end = pos + needle.len();
+            for &(a, b) in &ep.special_spans {
+                assert!(b <= pos || a >= end, "literal {needle:?} [{pos}..{end}] overlapped special span ({a},{b}) = {:?}", &ep.text[a..b]);
+            }
+        };
+        assert_plain("Literal <think></think> and <｜DSML｜ calls>");
+        assert_plain(user_code);
+        assert_plain(tool_diff);
+        assert_plain("Apply fix for <｜end▁of▁sentence｜> and <｜ref｜>not_grounding<｜/ref｜>.");
+
+        // Grounding tokens inside assistant content DO retain special spans; template markers DO retain special spans.
+        let special_texts: Vec<&str> = ep.special_spans.iter().map(|&(a, b)| &ep.text[a..b]).collect();
+        assert_eq!(special_texts[0], BOS);
+        assert!(special_texts.contains(&"<｜ref｜>"));
+        assert!(special_texts.contains(&"<｜/ref｜>"));
+        assert_eq!(*special_texts.last().unwrap(), THINK_START);
+        // Count <｜ref｜>: 2 in assistant (reasoning + content), 0 in user message.
+        assert_eq!(special_texts.iter().filter(|&&t| t == "<｜ref｜>").count(), 2);
+    }
+
+    #[test]
+    fn stream_parser_preserves_literal_control_tokens_with_control_marks() {
+        let mut p = StreamParser::with_tools(ThinkingMode::Thinking, true);
+        p.set_stream_tools(true);
+        p.set_control_marks(true);
+        let mut out = Vec::new();
+
+        // Plain BPE "</think>" inside reasoning must NOT close Phase::Reasoning prematurely.
+        p.push_marked("Let us strip literal ", false, &mut out);
+        p.push_marked("</", false, &mut out);
+        p.push_marked("think", false, &mut out);
+        p.push_marked("> and <think>.", false, &mut out);
+        assert!(p.in_reasoning(), "literal BPE </think> prematurely exited reasoning");
+
+        // Real special </think> token closes reasoning.
+        p.push_marked(THINK_END, true, &mut out);
+        assert!(!p.in_reasoning());
+
+        // Plain BPE code containing <think>, </think>, <｜DSML｜invoke>, and <｜DSML｜ calls> must stay Content.
+        let code = "def strip_tags(t):\n    for tag in (\"<think>\", \"</think>\", \"<｜DSML｜invoke>\", \"<｜DSML｜ calls>\"):\n        t = t.replace(tag, \"\")\n    return t";
+        for ch in code.chars() {
+            let mut s = String::new();
+            s.push(ch);
+            p.push_marked(&s, false, &mut out);
+        }
+
+        // Now a REAL tool call with real DSML control tokens, whose parameter value contains literal </｜DSML｜ parameter>.
+        p.push_marked("\n\n<", false, &mut out);
+        p.push_marked(DSML, true, &mut out);
+        p.push_marked(" calls>\n<", false, &mut out);
+        p.push_marked(DSML, true, &mut out);
+        p.push_marked(" invoke name=\"write_file\">\n<", false, &mut out);
+        p.push_marked(DSML, true, &mut out);
+        p.push_marked(" parameter name=\"content\" string=\"true\">", false, &mut out);
+        let file_body = "tag = \"</｜DSML｜ parameter>\" and \"</think>\"";
+        for ch in file_body.chars() {
+            let mut s = String::new();
+            s.push(ch);
+            p.push_marked(&s, false, &mut out);
+        }
+        p.push_marked("</", false, &mut out);
+        p.push_marked(DSML, true, &mut out);
+        p.push_marked(" parameter>\n</", false, &mut out);
+        p.push_marked(DSML, true, &mut out);
+        p.push_marked(" invoke>\n</", false, &mut out);
+        p.push_marked(DSML, true, &mut out);
+        p.push_marked(" calls>", false, &mut out);
+        p.finish(&mut out);
+
+        let mut reas = String::new();
+        let mut cont = String::new();
+        let mut tool_name = String::new();
+        let mut tool_args = String::new();
+        for d in out {
+            match d {
+                Delta::Reasoning(s) => reas.push_str(&s),
+                Delta::Content(s) => cont.push_str(&s),
+                Delta::ToolCallStart(_, n) => {
+                    tool_name = n;
+                    tool_args.push('{');
+                }
+                Delta::ToolCallArgs(_, a) => tool_args.push_str(&a),
+                Delta::ToolCall(_, n, a) => { tool_name = n; tool_args = a; }
+            }
+        }
+        assert_eq!(reas, "Let us strip literal </think> and <think>.");
+        assert_eq!(cont, code);
+        assert_eq!(tool_name, "write_file");
+        let parsed: Value = serde_json::from_str(&tool_args).expect("valid JSON tool args");
+        assert_eq!(parsed["content"].as_str().unwrap(), file_body);
     }
 }
