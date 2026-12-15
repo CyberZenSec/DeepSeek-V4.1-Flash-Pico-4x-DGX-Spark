@@ -34,6 +34,7 @@ LOOP_ADAPTER_DIR="${LOOP_ADAPTER_DIR:-$DATA_DIR/adapters/r5a/checkpoints/r5a-000
 MAX_CTX="${MAX_CTX:-1048576}"
 SLOTS="${SLOTS:-126}"
 BIG_SLOTS="${BIG_SLOTS:-1}"
+KV_UNITS="${KV_UNITS:-0}"
 WIDE_ROWS="${WIDE_ROWS:-640}"
 ENABLE_VISION="${ENABLE_VISION:-0}"
 VISION_PORT="${VISION_PORT:-18950}"
@@ -57,8 +58,12 @@ test -f "$TOKENIZER" || { echo "ERROR: Missing tokenizer at $TOKENIZER"; exit 1;
 test -s "$API_KEY_FILE" || { echo "ERROR: Missing API key at $API_KEY_FILE"; exit 1; }
 
 # Common lossless core flags
+SLOT_ARGS=("--big-slots" "$BIG_SLOTS")
+if [ "${KV_UNITS:-0}" -gt 0 ]; then
+  SLOT_ARGS=("--kv-units" "$KV_UNITS")
+fi
 ARGS=(
-  "--max-ctx" "$MAX_CTX" "--slots" "$SLOTS" "--big-slots" "$BIG_SLOTS"
+  "--max-ctx" "$MAX_CTX" "--slots" "$SLOTS" "${SLOT_ARGS[@]}"
   "--setenv" "DSGB10_BUDGET=1" "--setenv" "DSGB10_DRAFT1=6" "--setenv" "DSGB10_WIDE=$WIDE_ROWS"
   "--setenv" "DSGB10_BATCH_PREFILL=1024,4" "--setenv" "DSGB10_BATCH_PREFILL_WAIT_MS=6,5,35"
   "--draft-head4" "--draft-markov8" "--setenv" "DSGB10_HEAD4_C1=1"
@@ -231,6 +236,6 @@ export DSGB10_FRONT_ARGS="--tokenizer $TOKENIZER --model-name $MODEL_NAME --enco
 [ "$ENABLE_VISION" = "1" ] && DSGB10_FRONT_ARGS="$DSGB10_FRONT_ARGS --vision-addr 127.0.0.1:$VISION_PORT"
 [ -n "$FRONT_EXTRA" ] && DSGB10_FRONT_ARGS="$DSGB10_FRONT_ARGS $FRONT_EXTRA"
 
-echo "Starting Pico v2 (spark-max) | profile=$PROFILE${MS_DROP:+ without: $MS_DROP}${MS_SET:+ set: $MS_SET} | hairpin=$USE_HAIRPIN | port=$LISTEN_PORT | encoding=$ENCODING | slots=$SLOTS/$BIG_SLOTS"
+echo "Starting Pico v2 (spark-max) | profile=$PROFILE${MS_DROP:+ without: $MS_DROP}${MS_SET:+ set: $MS_SET} | hairpin=$USE_HAIRPIN | port=$LISTEN_PORT | encoding=$ENCODING | slots=$SLOTS/$([ "${KV_UNITS:-0}" -gt 0 ] && echo "kv=$KV_UNITS" || echo "big=$BIG_SLOTS")"
 cd "$SRC"
 exec engine/server/service.sh start

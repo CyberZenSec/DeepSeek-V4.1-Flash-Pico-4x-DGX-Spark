@@ -2140,9 +2140,12 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
                 }
             }
         };
-        let mut gen = match start(&app, &p, pass).await {
-            Ok(g) => g,
-            Err(e) => return last(e).await,
+        let mut gen = tokio::select! {
+            r = start(&app, &p, pass) => match r {
+                Ok(g) => g,
+                Err(e) => return last(e).await,
+            },
+            _ = tx.closed() => return,
         };
         gen.parser.set_stream_tools(true);
         dump(&app, &req, &p, &gen);
@@ -2162,7 +2165,10 @@ fn stream(app: Arc<App>, p: Prepared, req: Value, pass: Option<Pass>) -> Respons
         let mut jfilter = JsonFenceFilter::new(p.json_mode);
         let mut emitted_calls = 0usize;
         loop {
-            let end = gen.next(&mut out, &mut out_lp).await;
+            let end = tokio::select! {
+                e = gen.next(&mut out, &mut out_lp) => e,
+                _ = tx.closed() => return,
+            };
             let mut step_lp = if p.logprobs && !out_lp.is_empty() {
                 Some(json!({"content": std::mem::take(&mut out_lp)}))
             } else {
