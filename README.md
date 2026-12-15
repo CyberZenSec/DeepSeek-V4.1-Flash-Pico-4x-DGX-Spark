@@ -1,20 +1,33 @@
-# DeepSeek-V4.1-Flash-1017 on 4× NVIDIA DGX Spark (Pico v2 `spark-max`)
-
-> **Latest Production Recipe (`DeepSeek-V4.1-Flash-1214`, Wave 12 Hybrid + PR #9/#15/#17/#19 + `WIDE_FP4=15` + `--effort 25`):** See **[`docs/RECIPE-1214.md`](docs/RECIPE-1214.md)** for full benchmarks (`730–1,258 tok/s @ c=32`, `15.5K tok/s` cold prefill to `256K`, `0.17s` warm `256K` cache hit, `7.34M` dynamic buddy KV pool, `9/10` code + `4/4` agentic, `0` CJK leaks) and reproducible artifacts in [`results/1214/`](results/1214/).
->
-> ![DeepSeek-V4.1-Flash-1214 Overview](docs/assets/01-overview-specs.png)
-
+# DeepSeek-V4.1-Flash-1214 on 4× NVIDIA DGX Spark (Pico v2 `Wave 12 Hybrid`)
 
 <p align="center">
-  <img src="https://img.shields.io/badge/model-DeepSeek--V4.1--Flash--1017-0f172a?style=flat-square&labelColor=000000" alt="Model">
+  <img src="https://img.shields.io/badge/model-DeepSeek--V4.1--Flash--1214-0f172a?style=flat-square&labelColor=000000" alt="Model">
   <img src="https://img.shields.io/badge/hardware-4x%20NVIDIA%20DGX%20Spark%20(GB10)-76b900?style=flat-square&labelColor=000000" alt="Hardware">
-  <img src="https://img.shields.io/badge/IQ%20Index%20v1-90.02%2F100%20max%20%7C%2088.11%20low-7c3aed?style=flat-square&labelColor=000000" alt="OpenLLMs IQ">
-  <img src="https://img.shields.io/badge/prefill-16.4K%20cold%20%7C%202.93M%20cached%20(1M%20ctx)-2563eb?style=flat-square&labelColor=000000" alt="Prefill">
-  <img src="https://img.shields.io/badge/decode-198.5%201u%20%7C%201,522%20@%2096u%20SLO%20(1,653%20peak)%20%7C%201,207%20@%2080u%20ON-16a34a?style=flat-square&labelColor=000000" alt="Decode">
-  <img src="https://img.shields.io/badge/AIME%2025%2B26-96.67%25%20(58%2F60)%20%7C%20GPQA%2090.4%25-0891b2?style=flat-square&labelColor=000000" alt="AIME & GPQA">
-  <img src="https://img.shields.io/badge/integrity-0%20leaks%20%7C%200%20empty%20%7C%200%20cut%20%7C%20KL%200.0269-10b981?style=flat-square&labelColor=000000" alt="Integrity">
+  <img src="https://img.shields.io/badge/decode%20@%20c=32-730%20code%20%7C%201,258%20struct%20tok/s-16a34a?style=flat-square&labelColor=000000" alt="Decode">
+  <img src="https://img.shields.io/badge/prefill-15.5K%20cold%20@%20256K%20%7C%200.17s%20warm-2563eb?style=flat-square&labelColor=000000" alt="Prefill">
+  <img src="https://img.shields.io/badge/KV%20pool-7.34M%20GPU%20tok%20(1M%20ctx)-7c3aed?style=flat-square&labelColor=000000" alt="KV Pool">
+  <img src="https://img.shields.io/badge/quality-9/10%20code%20%7C%204/4%20agentic%20%7C%200%20CJK-10b981?style=flat-square&labelColor=000000" alt="Quality">
   <img src="https://img.shields.io/badge/license-MIT-f59e0b?style=flat-square&labelColor=000000" alt="License">
 </p>
+
+Production **4× NVIDIA DGX Spark (GB10, TP=4, switchless 2×200G ConnectX-7 hairpin)** recipe for **[`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)**, forked from [`bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark`](https://github.com/bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark) Wave 12 (`3448989`) with **PR #9, PR #15, PR #17, PR #19**, `WIDE_FP4=15`, `1214` `_Prompt` special-span protection, monotonic `EFFORT_LEVELS` (`--effort 25`), 16 KB CUDA CJK logit masking (`0` Chinese leaks), and `200`-image Vision support.
+
+👉 **Full 1214 recipe, configuration, and benchmarks:** **[`docs/RECIPE-1214.md`](docs/RECIPE-1214.md)** · Raw artifacts: **[`results/1214/`](results/1214/)**
+
+![DeepSeek-V4.1-Flash-1214 Architecture & Specs](docs/assets/01-overview-specs.png)
+
+<details>
+<summary><b>More 1214 Benchmark Graphics (Decode c=1→32 · Prefill 8K→256K & KV Cache · Quality & Effort U-Curve)</b></summary>
+
+![Decode Scaling c=1 to c=32](docs/assets/02-decode-c1-to-c32.png)
+![Prefill 8K to 256K & Dynamic Buddy KV Pool](docs/assets/03-prefill-256k-kv-cache.png)
+![Quality, Effort U-Curve & Before/After A/B](docs/assets/04-quality-effort-ab.png)
+
+</details>
+
+---
+
+## Upstream Wave 12 Baseline (`bonellisystems` · `DeepSeek-V4.1-Flash-1017`)
 
 Complete, reproducible **4× NVIDIA DGX Spark** recipe and standalone **Pico v2 (`spark-max` Wave 12 Final)** fork for **`deepseek-ai/DeepSeek-V4.1-Flash-1017`** (official or Keys-abliterated `wo_b` L10–35 overlay) over a **switchless 200G ConnectX-7 RoCEv2 ring**:
 
