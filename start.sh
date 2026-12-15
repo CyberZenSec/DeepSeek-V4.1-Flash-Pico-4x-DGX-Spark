@@ -31,6 +31,8 @@ DRAFT_WEIGHTS_TEMPLATE="${DRAFT_WEIGHTS_TEMPLATE:-}"
 CF_MLP_FILE="${CF_MLP_FILE:-$ROOT/cfmlp_wave12.bin}"
 CF_MLP_LOSSLESS_FILE="${CF_MLP_LOSSLESS_FILE:-$HOME/cfmlp_cml.bin}"
 LOOP_ADAPTER_DIR="${LOOP_ADAPTER_DIR:-$DATA_DIR/adapters/r5a/checkpoints/r5a-000300}"
+ABLIT_OVERLAY_DIR="${ABLIT_OVERLAY_DIR:-$DATA_DIR/ckpt-ablit-overlay-1214-a4.0}"
+ABLIT_ALIAS="${ABLIT_ALIAS:-a4.0}"
 MAX_CTX="${MAX_CTX:-1048576}"
 SLOTS="${SLOTS:-126}"
 BIG_SLOTS="${BIG_SLOTS:-1}"
@@ -227,12 +229,18 @@ if [ -f "$LOOP_ADAPTER_DIR/loop.json" ]; then
   FRONT_LOOP_ARGS="--loop-alias"
 fi
 
+FRONT_ABLIT_ARGS=""
+if [ -n "$ABLIT_OVERLAY_DIR" ] && [ -f "$ABLIT_OVERLAY_DIR/overlay.index.json" ]; then
+  ARGS+=("--setenv" "DSGB10_ABLIT_OVERLAY=$ABLIT_OVERLAY_DIR")
+  FRONT_ABLIT_ARGS="--ablit-alias $ABLIT_ALIAS"
+fi
+
 export DSGB10_PROD=1
 export DSGB10_ADDR="$LISTEN_ADDR"
 export DSGB10_PORT="$LISTEN_PORT"
 export DSGB10_KEY_FILE="$API_KEY_FILE"
 export DSGB10_ENGINE_ARGS="${ARGS[*]} ${PICO_EXTRA:-}"
-export DSGB10_FRONT_ARGS="--tokenizer $TOKENIZER --model-name $MODEL_NAME --encoding $ENCODING --prediction --max-image-rows-in-flight 40000 --top-p 1.0 --thinking-reserve 8192 --thinking-reserve-min 2048 $FRONT_LOOP_ARGS ${PICO_FRONT_EXTRA:-}"
+export DSGB10_FRONT_ARGS="--tokenizer $TOKENIZER --model-name $MODEL_NAME --encoding $ENCODING --prediction --max-image-rows-in-flight 40000 --top-p 1.0 --thinking-reserve 8192 --thinking-reserve-min 2048 $FRONT_LOOP_ARGS $FRONT_ABLIT_ARGS ${PICO_FRONT_EXTRA:-}"
 [ "$ENABLE_VISION" = "1" ] && DSGB10_FRONT_ARGS="$DSGB10_FRONT_ARGS --vision-addr 127.0.0.1:$VISION_PORT"
 [ -n "$FRONT_EXTRA" ] && DSGB10_FRONT_ARGS="$DSGB10_FRONT_ARGS $FRONT_EXTRA"
 

@@ -330,6 +330,49 @@ void Model::Impl::prefill_alloc(comm::Ring* ring) {
               M, (double)(free0 - free1) / 1073741824.0, free1 / 1073741824.0);
 }
 
+void Model::Impl::prefill_refresh_wob() {
+  if (!pf || ablit_layers.empty()) return;
+  detail::Prefill& p = *pf;
+  const size_t wslice = (size_t)kDim * kOPart;
+  const size_t sslice = (size_t)(kDim / 32) * (kOPart / 32);
+  bool need_dp = false;
+  for (const AblitLayer& al : ablit_layers)
+    if (p.dp_attn && al.layer < 20) { need_dp = true; break; }
+  uint8_t* tmp_wob = need_dp ? dalloc<uint8_t>((size_t)kRanks * wslice) : nullptr;
+  uint8_t* tmp_sob = need_dp ? dalloc<uint8_t>((size_t)kRanks * sslice) : nullptr;
+  uint8_t* inter_wob = need_dp ? dalloc<uint8_t>((size_t)kRanks * wslice) : nullptr;
+  uint8_t* inter_sob = need_dp ? dalloc<uint8_t>((size_t)kRanks * sslice) : nullptr;
+  const size_t krow_p = (size_t)(kOPart / 64) * 512, krow_f = kRanks * krow_p;
+  const size_t srow_p = kOPart / 32, srow_f = kRanks * srow_p;
+  for (const AblitLayer& al : ablit_layers) {
+    const int L = al.layer;
+    const LayerW& w = lw[L];
+    detail::PLayer& g = p.pl[L];
+    const bool dp = p.dp_attn && L < 20;
+    const comm::AgSeg ga[2] = {{w.wob, dp ? tmp_wob : g.wob, wslice},
+                               {w.sob, dp ? tmp_sob : g.sob, sslice}};
+    comm::allgather_multi(ch, ga, 2, st);
+    if (dp) {
+      uint8_t* dst_w = g.wob_all ? g.wob_all : inter_wob;
+      uint8_t* dst_s = g.sob_all ? g.sob_all : inter_sob;
+      for (int r = 0; r < kRanks; ++r) {
+        CUDA_CHECK(cudaMemcpy2DAsync(dst_w + r * krow_p, krow_f, tmp_wob + r * wslice, krow_p, krow_p, kDim / 8,
+                                     cudaMemcpyDeviceToDevice, st));
+        CUDA_CHECK(cudaMemcpy2DAsync(dst_s + r * srow_p, srow_f, tmp_sob + r * sslice, srow_p, srow_p, kDim / 32,
+                                     cudaMemcpyDeviceToDevice, st));
+      }
+      if (g.wob_4 && g.sob_4) {
+        dsk::quant_fp8_to_mxf4_l3(dst_w, dst_s, g.wob_4, g.sob_4, kDim, kRanks * kOPart, st);
+      }
+    }
+  }
+  sync();
+  if (tmp_wob) CUDA_CHECK(cudaFree(tmp_wob));
+  if (tmp_sob) CUDA_CHECK(cudaFree(tmp_sob));
+  if (inter_wob) CUDA_CHECK(cudaFree(inter_wob));
+  if (inter_sob) CUDA_CHECK(cudaFree(inter_sob));
+}
+
 #ifdef DSGB10_NVTX
 // Profiling builds: DSGB10_ROUTE_DUMP=<dir> has rank 0 write each pass's routes (every row, after the
 // FFN's all-gather) to <dir>/a<pos>.m<M>.L<LL>.i32, int32 [M][6] (bench_kernels moereal's layout). It

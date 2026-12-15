@@ -50,6 +50,8 @@ enum SubmitFlags : uint32_t {
   kFlagLoop = 64,
   // Ban CJK/Han + CJK punctuation + UTF-8 Han lead-byte tokens in logits.
   kFlagNoCjk = 128,
+  // Dual wo_b overlay variant (e.g. Blackfrost-AI/Ablagent a4.0 L14..L39 wo_b).
+  kFlagAblit = 256,
 };
 
 // An image's span of the prompt: positions [start, start + rows), every id 129264 (<｜deepseek_image｜>);

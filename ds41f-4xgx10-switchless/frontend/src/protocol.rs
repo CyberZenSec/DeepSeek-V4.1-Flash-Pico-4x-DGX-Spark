@@ -34,6 +34,8 @@ pub const FLAG_EXACT: u32 = 32;
 pub const FLAG_LOOP: u32 = 64;
 /// Ban CJK/Han + CJK punctuation + UTF-8 Han lead-byte tokens in logits.
 pub const FLAG_NO_CJK: u32 = 128;
+/// Dual wo_b overlay variant (e.g. Blackfrost-AI/Ablagent a4.0 L14..L39 wo_b).
+pub const FLAG_ABLIT: u32 = 256;
 
 pub const TOK_LOGPROBS: u32 = 1;
 pub const TOK_TOP: u32 = 2;

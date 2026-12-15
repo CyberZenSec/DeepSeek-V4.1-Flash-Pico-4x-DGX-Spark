@@ -34,6 +34,8 @@ struct Session {
     prompt_ids_len: usize,
     /// Collision-free image spans `(start, rows, hash)` in `ids`; empty for text-only sessions.
     img_sigs: Vec<(usize, u32, u64)>,
+    /// Dual wo_b overlay namespace: true = ablit variant, false = official.
+    ablit: bool,
     busy: bool,
     last_used: u64,
     /// Unix time of its last request: a saved table leaves out what is older than its limit.
@@ -152,7 +154,7 @@ impl SessionTable {
         let now = unix_now();
         let (mut body, mut n) = (Vec::new(), 0u64);
         for (&id, s) in &self.sessions {
-            if s.busy || !s.img_sigs.is_empty() || now.saturating_sub(s.t_used) > max_age_s {
+            if s.busy || s.ablit || !s.img_sigs.is_empty() || now.saturating_sub(s.t_used) > max_age_s {
                 continue;
             }
             n += 1;
@@ -255,7 +257,7 @@ impl SessionTable {
                 continue; // another tokenizer's ids
             }
             let prompt_ids_len = ids.len();
-            got.insert(id, Session { text: text.to_string(), ids, ends, special_spans, prompt_len, prompt_ids_len, img_sigs: Vec::new(), busy: false, last_used, t_used });
+            got.insert(id, Session { text: text.to_string(), ids, ends, special_spans, prompt_len, prompt_ids_len, img_sigs: Vec::new(), ablit: false, busy: false, last_used, t_used });
         }
         if r.at != body.len() {
             return Err("a bad body".into());
@@ -314,10 +316,14 @@ impl SessionTable {
     /// Choose the session and the token ids for a prompt with explicit 1214 `_Prompt` special spans.
     /// Text outside `spans` is encoded as plain BPE so literal control tokens in code/diffs never corrupt IDs.
     pub fn plan_with_spans(&mut self, text: &str, spans: &[(usize, usize)], tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
+        self.plan_with_spans_for(text, spans, tok, threads, false)
+    }
+
+    pub fn plan_with_spans_for(&mut self, text: &str, spans: &[(usize, usize)], tok: &Tokenizer, threads: usize, ablit: bool) -> (Plan, Vec<u64>) {
         self.clock += 1;
         let mut top: Option<(u64, usize)> = None;
         for (&id, s) in &self.sessions {
-            if !s.img_sigs.is_empty() {
+            if !s.img_sigs.is_empty() || s.ablit != ablit {
                 continue;
             }
             let raw = common_prefix(text.as_bytes(), s.text.as_bytes());
@@ -380,6 +386,7 @@ impl SessionTable {
             prompt_len: 0,
             prompt_ids_len: 0,
             img_sigs: Vec::new(),
+            ablit,
             busy: false,
             last_used: clock,
             t_used: 0,
@@ -398,13 +405,17 @@ impl SessionTable {
     }
 
     pub fn plan_fresh_with_spans(&mut self, text: &str, spans: &[(usize, usize)], tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
+        self.plan_fresh_with_spans_for(text, spans, tok, threads, false)
+    }
+
+    pub fn plan_fresh_with_spans_for(&mut self, text: &str, spans: &[(usize, usize)], tok: &Tokenizer, threads: usize, ablit: bool) -> (Plan, Vec<u64>) {
         self.clock += 1;
         let sid = self.new_id();
         let ids = tok.encode_spans(text, spans, threads);
         let clock = self.clock;
         self.sessions.insert(sid, Session {
             text: String::new(), ids: Vec::new(), ends: Vec::new(), special_spans: Vec::new(), prompt_len: 0, prompt_ids_len: 0,
-            img_sigs: Vec::new(), busy: true, last_used: clock, t_used: unix_now(),
+            img_sigs: Vec::new(), ablit, busy: true, last_used: clock, t_used: unix_now(),
         });
         let released = self.evict(sid);
         (Plan { session_id: sid, base_session_id: 0, reused: 0, ids, matched: 0, shared: 0, common: 0 }, released)
@@ -414,10 +425,17 @@ impl SessionTable {
     /// image span signatures `(start, rows, hash)`. Text-only sessions may be forked (reusing a
     /// shared system prompt prefix before the first image), never overwritten in place.
     pub fn plan_images(&mut self, expanded_ids: &[u32], img_sigs: &[(usize, u32, u64)]) -> (Plan, Vec<u64>) {
+        self.plan_images_for(expanded_ids, img_sigs, false)
+    }
+
+    pub fn plan_images_for(&mut self, expanded_ids: &[u32], img_sigs: &[(usize, u32, u64)], ablit: bool) -> (Plan, Vec<u64>) {
         const MIN_IMG_SHARED: usize = 16;
         self.clock += 1;
         let mut best: Option<(u64, usize, bool, u64)> = None; // (sid, common, idle, last_used)
         for (&id, s) in &self.sessions {
+            if s.ablit != ablit {
+                continue;
+            }
             let mut m = expanded_ids.iter().zip(&s.ids).take_while(|(a, b)| a == b).count();
             if !expanded_ids.is_empty() && m >= expanded_ids.len() {
                 m = expanded_ids.len() - 1;
@@ -497,6 +515,7 @@ impl SessionTable {
             prompt_len: 0,
             prompt_ids_len: 0,
             img_sigs: Vec::new(),
+            ablit,
             busy: false,
             last_used: clock,
             t_used: 0,
@@ -835,5 +854,32 @@ mod tests {
         assert!(plan2.reused >= plan1.ids.len(), "Turn 2 must reuse at least all Turn 1 prompt tokens");
         assert_eq!(tok.decode(&plan2.ids), ep2.text);
         assert_eq!(plan2.ids.iter().filter(|&&id| id == dsml_id).count(), 0);
+    }
+
+    #[test]
+    fn ablit_sessions_are_isolated_from_official() {
+        let tok = Tokenizer::from_file("/home/user/dsgb10/ckpt-official/tokenizer.json")
+            .or_else(|_| Tokenizer::from_file(TOKENIZER));
+        let Ok(tok) = tok else { return };
+        let mut t = SessionTable::new(8, 1 << 20);
+        let sys = "<｜begin▁of▁sentence｜><｜System｜>You are a careful assistant who answers briefly and well.";
+        let prompt = format!("{sys}<｜User｜>hello world<｜Assistant｜></think>");
+        let spans = tok.added_spans(&prompt);
+        let (p1, _) = t.plan_with_spans_for(&prompt, &spans, &tok, 1, false);
+        t.finish(p1.session_id, &prompt, &p1.ids, &[], &tok);
+        // Official reuses official
+        let (p2, _) = t.plan_with_spans_for(&prompt, &spans, &tok, 1, false);
+        assert_eq!(p2.session_id, p1.session_id);
+        assert!(p2.reused > 0);
+        // Ablit must NOT reuse official
+        let (p3, _) = t.plan_with_spans_for(&prompt, &spans, &tok, 1, true);
+        assert_ne!(p3.session_id, p1.session_id);
+        assert_eq!(p3.base_session_id, 0);
+        assert_eq!(p3.reused, 0);
+        t.finish(p3.session_id, &prompt, &p3.ids, &[], &tok);
+        // Second ablit DOES reuse ablit
+        let (p4, _) = t.plan_with_spans_for(&prompt, &spans, &tok, 1, true);
+        assert_eq!(p4.session_id, p3.session_id);
+        assert!(p4.reused > 0);
     }
 }

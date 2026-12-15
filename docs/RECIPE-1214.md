@@ -100,6 +100,18 @@ Why this **hybrid Wave 12** configuration won our controlled 3-axis A/B benchmar
 - **100% protected-payload preservation:** Only the `52` `layers.14..39.attn.wo_b` + `.scale` tensors are redirected in `ckpt-ablit/model.safetensors.index.json`; all `L0–L13` weights, all `384` routed MXFP4 experts, Engram tables, Vision encoder, and all `2,401` DSpark MTP tensors remain byte-identical to upstream `DeepSeek-V4.1-Flash-1214`.
 - **Requirements:** `pip install numpy safetensors` on rank 0 before running `./prepare-weights.sh --abliterated` (remove existing `~/dsgb10/weights/rank*.dsw` first if switching from `official`).
 
+### Simultaneous Dual-Model Serving (`DeepSeek-V4.1-Flash-1214` + `DeepSeek-V4.1-Flash-1214-a4.0`)
+
+Instead of choosing only one checkpoint, this repo supports serving **both** official `DeepSeek-V4.1-Flash-1214` and Blackfrost `a4.0` **concurrently inside a single `dsgb10_rank` ring**:
+- **How it works (`DSGB10_ABLIT_OVERLAY` + `dsfront --ablit-alias a4.0`):** Each rank loads the `26` `L14..L39` `attn.wo_b` + `.scale` overlay tensors into L1-tiled host-RAM banks alongside the official `wo_b` bank (`520.5 MiB` host RAM/rank, **`0` extra steady-state GPU VRAM**). On a variant transition, `Model::set_ablit()` swaps those `26` matrices in-place inside the existing writable weight arena, refreshes `wob_4`/`sob_4` and `prefill` shards (`prefill_refresh_wob`), and leaves all captured CUDA graphs, `DSpark` drafting, `COPY=1`, and `WIDE_FP4=15` untouched.
+- **Strict batch & KV isolation:** `dsfront` tags sessions by `ablit` mode (preventing cross-model KV prefix sharing and skipping `ablit` entries in disk session persistence), and `serve.cpp` isolates `official` vs `a4.0` flights (`kCmdAblit` / `kFlagAblit = 256`).
+- **Live verified telemetry (4× DGX Spark ring, `2026-12-15`):**
+  - **Byte-exact round-trip (`T=0.0`):** `official → a4.0 → official` produces byte-identical official outputs (`r1 == r3`), deterministic `a4.0` outputs (`r2 == r4`), identical coding accuracy, and verified divergence on refusal/policy prompts.
+  - **Strict KV isolation:** Warm official prefix (`2048/2186` cached, `0.170 s` TTFT) yields **`0` cached** on `a4.0` cold (`0.374 s` TTFT), followed by `2048/2192` cached (`0.162 s` TTFT) on `a4.0` warm.
+  - **Speed & switch cost (`c=1`, `T=0.0`):** `0 ms` overhead within a variant (`126.9–149.8 tok/s` official, `122.2–140.5 tok/s` `a4.0`, `~104–110 ms` TTFT); `~95–110 ms` one-time weight swap on variant switch.
+  - **Concurrent mixed load (`c=8`: 4 official + 4 `a4.0` simultaneously):** `8/8` succeeded cleanly in `8.36 s` (`166.3 tok/s` aggregate, `0` errors).
+  - **Setup:** Bake the overlay into `$DATA_DIR/ckpt-ablit-overlay-1214-a4.0` and sync it to the same path on all 4 ranks; `start.sh` auto-detects `overlay.index.json` and exposes both models via `/v1/models`.
+
 ## Quick Start & Reproducing the Benchmark
 
 ```bash

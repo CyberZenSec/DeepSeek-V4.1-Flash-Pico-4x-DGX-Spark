@@ -402,6 +402,10 @@ class Model {
   void set_loop_depth(int d);
   bool loop_loaded() const;
 
+  // Dual wo_b overlay switching (e.g. Blackfrost a4.0; default false = official, zero overhead when unchanged).
+  void set_ablit(bool on);
+  bool ablit_loaded() const;
+
   int rank() const;
   cudaStream_t stream() const;
 

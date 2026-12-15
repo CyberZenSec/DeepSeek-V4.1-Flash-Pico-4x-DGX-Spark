@@ -9,6 +9,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -664,7 +665,232 @@ void Model::Impl::bind(dsw::WeightFile& wf, comm::Ring& ring) {
       }
     }
   }
+  ablit_ring = &ring;
+  if (const char* ao = getenv("DSGB10_ABLIT_OVERLAY")) {
+    if (*ao) load_ablit_overlay(ao);
+  }
   bound = true;
+}
+
+namespace {
+// Minimal safetensors parser for F8_E4M3 / U8 overlay shards (layer-000XX-wo-b.safetensors)
+struct AblitStEntry {
+  std::string dtype;
+  std::vector<int64_t> shape;
+  uint64_t off0 = 0, off1 = 0;
+};
+bool parse_ablit_st_header(std::ifstream& f, std::map<std::string, AblitStEntry>& out, uint64_t& data_base) {
+  uint64_t hlen = 0;
+  f.read(reinterpret_cast<char*>(&hlen), 8);
+  if (!f || hlen < 2 || hlen > (64ull << 20)) return false;
+  std::string hdr(hlen, '\0');
+  f.read(hdr.data(), (std::streamsize)hlen);
+  if (!f) return false;
+  data_base = 8 + hlen;
+  size_t pos = 0;
+  auto skip_ws = [&]() { while (pos < hdr.size() && (hdr[pos] == ' ' || hdr[pos] == '\n' || hdr[pos] == '\r' || hdr[pos] == '\t')) ++pos; };
+  auto read_str = [&]() -> std::string {
+    skip_ws();
+    if (pos >= hdr.size() || hdr[pos] != '"') return {};
+    ++pos;
+    std::string r;
+    while (pos < hdr.size() && hdr[pos] != '"') {
+      if (hdr[pos] == '\\' && pos + 1 < hdr.size()) ++pos;
+      r.push_back(hdr[pos++]);
+    }
+    if (pos < hdr.size()) ++pos;
+    return r;
+  };
+  auto read_i64 = [&]() -> int64_t {
+    skip_ws();
+    char* end = nullptr;
+    int64_t v = std::strtoll(hdr.c_str() + pos, &end, 10);
+    if (end) pos = (size_t)(end - hdr.c_str());
+    return v;
+  };
+  auto skip_val = [&](auto& self) -> void {
+    skip_ws();
+    if (pos >= hdr.size()) return;
+    if (hdr[pos] == '"') { (void)read_str(); }
+    else if (hdr[pos] == '{') {
+      ++pos;
+      while (pos < hdr.size()) {
+        skip_ws();
+        if (hdr[pos] == '}') { ++pos; break; }
+        (void)read_str(); skip_ws(); if (pos < hdr.size() && hdr[pos] == ':') ++pos;
+        self(self); skip_ws(); if (pos < hdr.size() && hdr[pos] == ',') ++pos;
+      }
+    } else if (hdr[pos] == '[') {
+      ++pos;
+      while (pos < hdr.size()) {
+        skip_ws();
+        if (hdr[pos] == ']') { ++pos; break; }
+        self(self); skip_ws(); if (pos < hdr.size() && hdr[pos] == ',') ++pos;
+      }
+    } else {
+      while (pos < hdr.size() && hdr[pos] != ',' && hdr[pos] != '}' && hdr[pos] != ']') ++pos;
+    }
+  };
+  skip_ws();
+  if (pos >= hdr.size() || hdr[pos] != '{') return false;
+  ++pos;
+  while (pos < hdr.size()) {
+    skip_ws();
+    if (hdr[pos] == '}') break;
+    std::string key = read_str();
+    skip_ws(); if (pos < hdr.size() && hdr[pos] == ':') ++pos;
+    skip_ws();
+    if (key == "__metadata__") {
+      skip_val(skip_val);
+    } else if (pos < hdr.size() && hdr[pos] == '{') {
+      ++pos;
+      AblitStEntry ent;
+      while (pos < hdr.size()) {
+        skip_ws();
+        if (hdr[pos] == '}') { ++pos; break; }
+        std::string fk = read_str();
+        skip_ws(); if (pos < hdr.size() && hdr[pos] == ':') ++pos;
+        skip_ws();
+        if (fk == "dtype") ent.dtype = read_str();
+        else if (fk == "shape" && pos < hdr.size() && hdr[pos] == '[') {
+          ++pos;
+          while (pos < hdr.size()) {
+            skip_ws(); if (hdr[pos] == ']') { ++pos; break; }
+            ent.shape.push_back(read_i64());
+            skip_ws(); if (pos < hdr.size() && hdr[pos] == ',') ++pos;
+          }
+        } else if (fk == "data_offsets" && pos < hdr.size() && hdr[pos] == '[') {
+          ++pos;
+          ent.off0 = (uint64_t)read_i64();
+          skip_ws(); if (pos < hdr.size() && hdr[pos] == ',') ++pos;
+          ent.off1 = (uint64_t)read_i64();
+          while (pos < hdr.size() && hdr[pos] != ']') ++pos;
+          if (pos < hdr.size()) ++pos;
+        } else {
+          skip_val(skip_val);
+        }
+        skip_ws(); if (pos < hdr.size() && hdr[pos] == ',') ++pos;
+      }
+      out.emplace(std::move(key), std::move(ent));
+    } else {
+      skip_val(skip_val);
+    }
+    skip_ws(); if (pos < hdr.size() && hdr[pos] == ',') ++pos;
+  }
+  return true;
+}
+}  // namespace
+
+void Model::Impl::load_ablit_overlay(const char* dir) {
+  const size_t w_bytes = (size_t)kDim * kOPart;
+  const size_t s_bytes = (size_t)(kDim / 32) * (kOPart / 32);
+  const size_t full_k = (size_t)kRanks * kOPart;
+  const size_t full_sk = (size_t)kRanks * (kOPart / 32);
+  uint8_t* tmp_raw = nullptr;
+  uint8_t* tmp_tiled = nullptr;
+  std::vector<uint8_t> row_buf(full_k);
+  std::vector<uint8_t> slice_w(w_bytes);
+  std::vector<uint8_t> srow_buf(full_sk);
+
+  int first_l = -1, last_l = -1;
+  for (int L = opt.first_layer; L < opt.n_layers; ++L) {
+    char fname[64];
+    std::snprintf(fname, sizeof(fname), "/layer-%05d-wo-b.safetensors", L);
+    std::string path = std::string(dir) + fname;
+    std::ifstream f(path, std::ios::binary);
+    if (!f) continue;
+
+    std::map<std::string, AblitStEntry> hdr;
+    uint64_t data_base = 0;
+    if (!parse_ablit_st_header(f, hdr, data_base))
+      die("ablit: failed to parse safetensors header in %s", path.c_str());
+
+    const std::string wk = "layers." + std::to_string(L) + ".attn.wo_b.weight";
+    const std::string sk = "layers." + std::to_string(L) + ".attn.wo_b.scale";
+    auto wit = hdr.find(wk), sit = hdr.find(sk);
+    if (wit == hdr.end() || sit == hdr.end())
+      die("ablit: missing %s or %s in %s", wk.c_str(), sk.c_str(), path.c_str());
+    if (wit->second.shape.size() != 2 || wit->second.shape[0] != kDim || wit->second.shape[1] != (int64_t)full_k)
+      die("ablit: bad shape for %s in %s", wk.c_str(), path.c_str());
+    if (sit->second.shape.size() != 2 || sit->second.shape[0] != kDim / 32 || sit->second.shape[1] != (int64_t)full_sk)
+      die("ablit: bad shape for %s in %s", sk.c_str(), path.c_str());
+
+    if (!tmp_raw) {
+      tmp_raw = dalloc<uint8_t>(w_bytes);
+      tmp_tiled = dalloc<uint8_t>(w_bytes);
+    }
+
+    AblitLayer al;
+    al.layer = L;
+    al.wob[0].resize(w_bytes);
+    al.sob[0].resize(s_bytes);
+    al.wob[1].resize(w_bytes);
+    al.sob[1].resize(s_bytes);
+
+    // Snapshot official L1-tiled wo_b + scale
+    const LayerW& w = lw[L];
+    CUDA_CHECK(cudaMemcpy(al.wob[0].data(), w.wob, w_bytes, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(al.sob[0].data(), w.sob, s_bytes, cudaMemcpyDeviceToHost));
+
+    // Read overlay weight & column-slice [rank*kOPart .. (rank+1)*kOPart), then L1-tile identically to bind()
+    f.seekg((std::streamoff)(data_base + wit->second.off0));
+    const size_t col0 = (size_t)rank * kOPart;
+    for (int row = 0; row < kDim; ++row) {
+      f.read(reinterpret_cast<char*>(row_buf.data()), (std::streamsize)full_k);
+      if (!f) die("ablit: truncated read on %s row %d", path.c_str(), row);
+      std::memcpy(slice_w.data() + (size_t)row * kOPart, row_buf.data() + col0, kOPart);
+    }
+    CUDA_CHECK(cudaMemcpyAsync(tmp_raw, slice_w.data(), w_bytes, cudaMemcpyHostToDevice, st));
+    dsk::tile_fp8(tmp_raw, tmp_tiled, kDim, kOPart, st);
+    CUDA_CHECK(cudaMemcpyAsync(al.wob[1].data(), tmp_tiled, w_bytes, cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+
+    // Read overlay scale & column-slice [rank*(kOPart/32) ..)
+    f.seekg((std::streamoff)(data_base + sit->second.off0));
+    const size_t scol0 = (size_t)rank * (kOPart / 32);
+    for (int row = 0; row < kDim / 32; ++row) {
+      f.read(reinterpret_cast<char*>(srow_buf.data()), (std::streamsize)full_sk);
+      if (!f) die("ablit: truncated scale read on %s row %d", path.c_str(), row);
+      std::memcpy(al.sob[1].data() + (size_t)row * (kOPart / 32), srow_buf.data() + scol0, kOPart / 32);
+    }
+
+    if (first_l < 0) first_l = L;
+    last_l = L;
+    ablit_layers.push_back(std::move(al));
+  }
+  if (tmp_raw) CUDA_CHECK(cudaFree(tmp_raw));
+  if (tmp_tiled) CUDA_CHECK(cudaFree(tmp_tiled));
+  if (!ablit_layers.empty()) {
+    ablit_loaded = true;
+    ablit_active = false;
+    const double mib = ablit_layers.size() * 2.0 * (w_bytes + s_bytes) / 1048576.0;
+    if (rank == 0)
+      std::printf("ablit: rank 0: loaded %zu wo_b overlay layers (L%d..L%d, %.1f MiB host banks) from %s\n",
+                  ablit_layers.size(), first_l, last_l, mib, dir);
+  } else if (rank == 0) {
+    std::printf("ablit: rank 0: warning: no layer-*-wo-b.safetensors found in %s\n", dir);
+  }
+}
+
+void Model::Impl::set_ablit(bool on) {
+  if (!ablit_loaded || ablit_active == on) return;
+  sync();
+  if (ablit_ring) ablit_ring->barrier();
+  const int idx = on ? 1 : 0;
+  const size_t w_bytes = (size_t)kDim * kOPart;
+  const size_t s_bytes = (size_t)(kDim / 32) * (kOPart / 32);
+  for (const AblitLayer& al : ablit_layers) {
+    LayerW& w = lw[al.layer];
+    CUDA_CHECK(cudaMemcpyAsync(const_cast<uint8_t*>(w.wob), al.wob[idx].data(), w_bytes, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(const_cast<uint8_t*>(w.sob), al.sob[idx].data(), s_bytes, cudaMemcpyHostToDevice, st));
+    if (w.wob_4 && w.sob_4) {
+      dsk::quant_fp8_to_mxf4_l3(w.wob, w.sob, const_cast<uint8_t*>(w.wob_4), const_cast<uint8_t*>(w.sob_4), kDim, kOPart, st);
+    }
+  }
+  if (pf) prefill_refresh_wob();
+  sync();
+  if (ablit_ring) ablit_ring->barrier();
+  ablit_active = on;
 }
 
 // The head's coding: made beside the head, decoded and compared with it in full, then copied over it (the
@@ -2193,6 +2419,8 @@ bool Model::cert_stats(uint32_t out[8]) const {
 }
 void Model::set_loop_depth(int d) { d_->loop_depth = (d >= 2 && d_->loop_st.loaded) ? d : 1; d_->loop_pass = 0; }
 bool Model::loop_loaded() const { return d_->loop_st.loaded; }
+void Model::set_ablit(bool on) { d_->set_ablit(on); }
+bool Model::ablit_loaded() const { return d_->ablit_loaded; }
 int Model::rank() const { return d_->rank; }
 cudaStream_t Model::stream() const { return d_->st; }
 

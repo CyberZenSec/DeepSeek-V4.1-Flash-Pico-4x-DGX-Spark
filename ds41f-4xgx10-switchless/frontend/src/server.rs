@@ -33,6 +33,8 @@ pub struct ServerConfig {
     pub model_name: String,
     /// Advertise `<model_name>-loop` (opt-in R5-A@300 d=2 looping; default model stays d=1).
     pub loop_alias: bool,
+    /// Optional dual wo_b overlay alias suffix (e.g. `a4.0` -> advertises `<model_name>-a4.0`).
+    pub ablit_alias: Option<String>,
     pub api_key: Option<String>,
     /// Default and cap for max_tokens (the kit's DSV41_MAX_NEW_TOKENS). 0 means follow the engine's
     /// context window: no cap besides the context window itself.
@@ -409,6 +411,10 @@ async fn models(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
         let lid = format!("{}-loop", app.cfg.model_name);
         data.push(model_object_named(&app, &lid));
     }
+    if let Some(suf) = &app.cfg.ablit_alias {
+        let aid = format!("{}-{suf}", app.cfg.model_name);
+        data.push(model_object_named(&app, &aid));
+    }
     let body = json!({"object": "list", "data": data});
     (StatusCode::OK, [("content-type", "application/json")], body.to_string()).into_response()
 }
@@ -418,7 +424,8 @@ async fn model_by_id(State(app): State<Arc<App>>, headers: HeaderMap, Path(id): 
         return r;
     }
     let lid = format!("{}-loop", app.cfg.model_name);
-    if id != app.cfg.model_name && !(app.cfg.loop_alias && id == lid) {
+    let is_ablit = app.cfg.ablit_alias.as_deref().map_or(false, |s| id == format!("{}-{s}", app.cfg.model_name));
+    if id != app.cfg.model_name && !(app.cfg.loop_alias && id == lid) && !is_ablit {
         let body = json!({"error": {
             "message": format!("The model '{id}' does not exist"),
             "type": "invalid_request_error", "param": "model", "code": "model_not_found"
@@ -440,6 +447,7 @@ pub struct Prepared {
     pub parallel_tool_calls: bool,
     pub json_mode: bool,
     pub loop_mode: bool,
+    pub ablit_mode: bool,
     pub no_cjk: bool,
     pub requested_model: String,
     pub logprobs: bool,
@@ -1053,6 +1061,7 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
     if cfg.loop_alias && requested_model == format!("{}-loop", cfg.model_name) {
         loop_mode = true;
     }
+    let ablit_mode = cfg.ablit_alias.as_deref().map_or(false, |s| requested_model == format!("{}-{s}", cfg.model_name));
     let ld_val = r.get("loop_depth").or_else(|| ctk.and_then(|c| c.get("loop_depth")));
     if let Some(v) = ld_val {
         match num_i64(v) {
@@ -1082,6 +1091,7 @@ pub fn prepare(cfg: &ServerConfig, req: &Value) -> Result<Prepared, String> {
         parallel_tool_calls,
         json_mode,
         loop_mode,
+        ablit_mode,
         no_cjk,
         requested_model,
         logprobs,
@@ -1604,6 +1614,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         let spans = p.special_spans.clone();
         let parts = p.prediction.clone();
         let p_loop = p.loop_mode;
+        let p_ablit = p.ablit_mode;
         tokio::task::spawn_blocking(move || {
             // copy drafts: the prediction's ids (plain BPE so literal tags in code match!),
             // its parts kept apart by an id the engine never drafts
@@ -1620,9 +1631,9 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
             pred.truncate(app2.cfg.prediction_max);
             let mut t = app2.sessions.lock().unwrap();
             let (plan, released) = if p_loop {
-                t.plan_fresh_with_spans(&text, &spans, &app2.tok, app2.cfg.tokenize_threads)
+                t.plan_fresh_with_spans_for(&text, &spans, &app2.tok, app2.cfg.tokenize_threads, p_ablit)
             } else {
-                t.plan_with_spans(&text, &spans, &app2.tok, app2.cfg.tokenize_threads)
+                t.plan_with_spans_for(&text, &spans, &app2.tok, app2.cfg.tokenize_threads, p_ablit)
             };
             (plan, released, pred)
         })
@@ -1660,6 +1671,7 @@ async fn start(app: &Arc<App>, p: &Prepared, pass: Pass) -> Result<Gen, ApiError
         | if p.logprobs { FLAG_LOGPROBS } else { 0 }
         | if p.json_mode { crate::protocol::FLAG_EXACT } else { 0 }
         | if p.loop_mode { crate::protocol::FLAG_LOOP } else { 0 }
+        | if p.ablit_mode { crate::protocol::FLAG_ABLIT } else { 0 }
         | if p.no_cjk { crate::protocol::FLAG_NO_CJK } else { 0 };
     let submit = Submit {
         req_id: 0,
@@ -1857,7 +1869,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         .zip(&enc.hashes)
         .map(|((&st, &r), &h)| (st as usize, r, h))
         .collect();
-    let (plan, released) = app.sessions.lock().unwrap().plan_images(&ids, &img_sigs);
+    let (plan, released) = app.sessions.lock().unwrap().plan_images_for(&ids, &img_sigs, p.ablit_mode);
     for s in released {
         app.engine.release(s);
     }
@@ -1881,6 +1893,7 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
             | if p.logprobs { FLAG_LOGPROBS } else { 0 }
             | if p.json_mode { crate::protocol::FLAG_EXACT } else { 0 }
             | if p.loop_mode { crate::protocol::FLAG_LOOP } else { 0 }
+            | if p.ablit_mode { crate::protocol::FLAG_ABLIT } else { 0 }
             | if p.no_cjk { crate::protocol::FLAG_NO_CJK } else { 0 },
         n_top_logprobs: if p.logprobs { p.top_logprobs } else { 0 },
         prefix_hint: plan.reused as u32,
@@ -1960,7 +1973,8 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
     match obj.get("model") {
         Some(Value::String(m)) if !m.is_empty() => {
             let lid = format!("{}-loop", app.cfg.model_name);
-            if *m != app.cfg.model_name && !(app.cfg.loop_alias && *m == lid) {
+            let is_ablit = app.cfg.ablit_alias.as_deref().map_or(false, |s| *m == format!("{}-{s}", app.cfg.model_name));
+            if *m != app.cfg.model_name && !(app.cfg.loop_alias && *m == lid) && !is_ablit {
                 let body = json!({"error": {
                     "message": format!("The model '{m}' does not exist"),
                     "type": "invalid_request_error", "param": "model", "code": "model_not_found"
@@ -2259,6 +2273,7 @@ pub(crate) mod tests {
         ServerConfig {
             model_name: "m".into(),
             loop_alias: false,
+            ablit_alias: None,
             api_key: None,
             max_tokens_cap: 32768,
             prediction: true,
@@ -3044,5 +3059,17 @@ pub(crate) mod tests {
         }
         acc2.push_str(&jf2.finish());
         assert_eq!(acc2, "{\"k\": \"```\"}");
+    }
+
+    #[test]
+    fn ablit_alias_sets_mode_and_isolates_sessions() {
+        let mut c = cfg();
+        c.ablit_alias = Some("a4.0".into());
+        let p_off = prepare(&c, &json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]})).unwrap();
+        let p_ab = prepare(&c, &json!({"model": "m-a4.0", "messages": [{"role": "user", "content": "hi"}]})).unwrap();
+        assert!(!p_off.ablit_mode);
+        assert!(p_ab.ablit_mode);
+        assert_eq!(p_ab.requested_model, "m-a4.0");
+
     }
 }

@@ -1283,12 +1283,15 @@ class Server {
       return true;
     };
 
+    bool have_batch_ablit = false, batch_ablit = false;
     while (!ready_.empty() && (int)cands.size() < cap_n) {
       Request rq = std::move(ready_.front());
       ready_.pop_front();
       const fe::SubmitHeader& h = rq.h;
+      const bool rq_ablit = (h.flags & fe::kFlagAblit) != 0;
       const int n = (int)rq.prompt.size();
       bool ok = n >= 1 && n < o_.max_ctx && h.session_id != 0 && h.max_new_tokens >= 1 &&
+                (!have_batch_ablit || rq_ablit == batch_ablit) &&
                 rq.stop.size() <= (size_t)kMaxStop && rq.spans.empty() && !(h.flags & fe::kFlagLoop) && !Io::cancelled(rq) &&
                 (h.temperature >= 0.f) && (h.top_p > 0.f && h.top_p <= 1.f) &&
                 !flying_.count(h.session_id) && !seen_sid.count(h.session_id);
@@ -1362,6 +1365,7 @@ class Server {
         skipped.push_back(std::move(rq));
         continue;
       }
+      if (!have_batch_ablit) { have_batch_ablit = true; batch_ablit = rq_ablit; }
       used_slot[s] = 1;
       seen_sid.insert(h.session_id);
       if (src_id && src_id != h.session_id) batch_src.insert(src_id);
@@ -1546,7 +1550,7 @@ class Server {
             bc.n = sub_n;
             bc.slot = sub_e[0].slot;
             bc.flags = (bp_accept && m_.spec_batch_entries() >= 2 ? model::kFlagSpecAccept : 0) |
-                       (do_ced ? model::kFlagPrefillCed : 0);
+                       (do_ced ? model::kFlagPrefillCed : 0) | (batch_ablit ? kCmdAblit : 0);
             issue(bc);
             bcast_tf(ring_, bc, sub_e, sub_t, 0);
             batch_prefill_packed(m_, bc, sub_e, sub_t, wd_, [&](int i, const model::SampleOut& o, int row) {
@@ -1568,7 +1572,7 @@ class Server {
             bc.rows = G;
             bc.n = sub_n;
             bc.slot = sub_e[0].slot;
-            bc.flags = model::kFlagNoHead | (bp_accept && m_.spec_batch_entries() >= 2 ? model::kFlagSpecAccept : 0);
+            bc.flags = model::kFlagNoHead | (bp_accept && m_.spec_batch_entries() >= 2 ? model::kFlagSpecAccept : 0) | (batch_ablit ? kCmdAblit : 0);
             issue(bc);
             bcast_tf(ring_, bc, sub_e, sub_t, 0);
             std::vector<int> seen(sub_n, 0);
@@ -1601,7 +1605,7 @@ class Server {
       bc.rows = G;
       bc.n = N;
       bc.slot = e[0].slot;
-      bc.flags = model::kFlagNoHead | (bp_accept && m_.spec_batch_entries() >= 2 ? model::kFlagSpecAccept : 0);
+      bc.flags = model::kFlagNoHead | (bp_accept && m_.spec_batch_entries() >= 2 ? model::kFlagSpecAccept : 0) | (batch_ablit ? kCmdAblit : 0);
       issue(bc);
       bcast_tf(ring_, bc, e, toks, 0);
       std::vector<int> seen(N, 0);
@@ -1951,6 +1955,7 @@ class Server {
         all_pf = false;
         c.op = kCmdRows;
         if (h.flags & fe::kFlagLoop) c.flags |= kCmdLoop;
+        if (h.flags & fe::kFlagAblit) c.flags |= kCmdAblit;
         std::copy(prompt.begin() + pos, prompt.begin() + pos + R, c.tokens);
         issue(c);
         const uint64_t k = run_rows(m_, c);
@@ -1960,7 +1965,7 @@ class Server {
         S->w = std::max(S->w, pos + R + (m_.spec() ? std::max(dspark::draft_rows(), dspark::draft_rows_batch()) : 0));  // its draft's block keys
       } else {
         c.op = kCmdPrefill;
-        c.flags = (last ? kPfSample : 0) | (ced ? kPfCed : 0) | ((h.flags & fe::kFlagLoop) ? kCmdLoop : 0);
+        c.flags = (last ? kPfSample : 0) | (ced ? kPfCed : 0) | ((h.flags & fe::kFlagLoop) ? kCmdLoop : 0) | ((h.flags & fe::kFlagAblit) ? kCmdAblit : 0);
         const int rest = n - pos - R;
         if (!adapt) c.next = rest > o_.small_rows || ((ced || !step_ok) && rest > 0) ? std::min(o_.prefill_rows, rest) : 0;
         else if (rest > 0) c.next = step_path(pos + R, chunk_rows(pos + R)) ? 0 : chunk_rows(pos + R);  // the next chunk's
@@ -2188,13 +2193,14 @@ class Server {
   void run() {
     std::vector<Flight> fl;
     std::set<uint64_t> keep;
-    std::deque<Flight> later;  // big_slots / loop isolation
-    bool have_loop_mode = false, want_loop = false;
+    std::deque<Flight> later;  // big_slots / loop / ablit isolation
+    bool have_loop_mode = false, want_loop = false, want_ablit = false;
     while (fl.size() < slot_.size() && !rot_.empty()) {
       Flight f = std::move(rot_.front());
       rot_.pop_front();
       const bool f_loop = (f.rq.h.flags & fe::kFlagLoop) != 0;
-      if (have_loop_mode && f_loop != want_loop) {
+      const bool f_ablit = (f.rq.h.flags & fe::kFlagAblit) != 0;
+      if (have_loop_mode && (f_loop != want_loop || f_ablit != want_ablit)) {
         later.push_back(std::move(f));
         continue;
       }
@@ -2207,7 +2213,7 @@ class Server {
       }
       f.paused_s += now_s() - f.t_paused;
       if (!live && !go(f, true, keep)) continue;
-      if (!have_loop_mode) { have_loop_mode = true; want_loop = f_loop; }
+      if (!have_loop_mode) { have_loop_mode = true; want_loop = f_loop; want_ablit = f_ablit; }
       keep.insert(f.rq.h.session_id);
       fl.push_back(std::move(f));
     }
@@ -2256,8 +2262,12 @@ class Server {
     if (Io::cancelled(P.rq) || !can_gap()) return;  // a cancelled prefill ends at its next chunk, with no gap
     std::vector<size_t> at;  // the gap's flights' places in the turns
     std::vector<Flight> fl;
+    const bool p_loop = (P.rq.h.flags & fe::kFlagLoop) != 0;
+    const bool p_ablit = (P.rq.h.flags & fe::kFlagAblit) != 0;
     for (size_t i = 0; i < rot_.size() && fl.size() < slot_.size(); ++i)
-      if (live(rot_[i])) at.push_back(i), fl.push_back(std::move(rot_[i]));
+      if (live(rot_[i]) && ((rot_[i].rq.h.flags & fe::kFlagLoop) != 0) == p_loop &&
+          ((rot_[i].rq.h.flags & fe::kFlagAblit) != 0) == p_ablit)
+        at.push_back(i), fl.push_back(std::move(rot_[i]));
     if (fl.empty()) return;
     const double t0 = now_s();
     std::vector<int> out0(fl.size());
@@ -2325,6 +2335,7 @@ class Server {
     c.snap_every = o_.snap_every;
     const bool is_loop = (h.flags & fe::kFlagLoop) != 0;
     if (is_loop) { c.flags |= kCmdLoop; c.ahead = 0; }
+    if (h.flags & fe::kFlagAblit) c.flags |= kCmdAblit;
     c.spec = is_loop ? 0 : o_.spec;
     c.spec_drafts = o_.spec_drafts;
     c.spec_thresh = o_.spec_thresh;
@@ -2384,6 +2395,7 @@ class Server {
   void decode_batch(std::vector<Flight>& fl, bool turns, std::vector<uint32_t>& why, int budget = 0, int* steps = nullptr) {
     const int n = (int)fl.size();
     const bool want_loop = (fl[0].rq.h.flags & fe::kFlagLoop) != 0;
+    const bool want_ablit = (fl[0].rq.h.flags & fe::kFlagAblit) != 0;
     const bool drafts = !want_loop && o_.spec && m_.spec() && n <= m_.spec_batch_rows() / 2 && n <= m_.spec_batch_entries();
     std::vector<BatchEntry> e(n);
     std::vector<Session*> S(n);
@@ -2407,7 +2419,7 @@ class Server {
     c.op = drafts ? kCmdSpecBatch : kCmdBatch;
     c.n = n;
     c.slot = e[0].slot;
-    c.flags = (o_.spec && !want_loop && budget <= 0 ? kBatchSolo : 0) | (want_loop ? kCmdLoop : 0);  // in a gap the last one left stays in the batch to its end
+    c.flags = (o_.spec && !want_loop && budget <= 0 ? kBatchSolo : 0) | (want_loop ? kCmdLoop : 0) | (want_ablit ? kCmdAblit : 0);  // in a gap the last one left stays in the batch to its end
     if (drafts) {
       c.spec = 1;
       c.spec_drafts = o_.spec_drafts;

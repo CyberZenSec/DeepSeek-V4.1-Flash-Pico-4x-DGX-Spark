@@ -142,7 +142,10 @@ model::Ctl to_ctl(const Cmd& c) {
 
 struct LoopScope {
   model::Model& m;
-  LoopScope(model::Model& m_, uint32_t fl) : m(m_) { m.set_loop_depth((fl & kCmdLoop) ? 2 : 1); }
+  LoopScope(model::Model& m_, uint32_t fl) : m(m_) {
+    m.set_ablit((fl & kCmdAblit) != 0);
+    m.set_loop_depth((fl & kCmdLoop) ? 2 : 1);
+  }
   ~LoopScope() { m.set_loop_depth(1); }
 };
 
@@ -433,7 +436,7 @@ DecodeEnd copy_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
       x.spec_tok = cc.spec_tok, x.spec_ms = cc.spec_ms;
       x.guard = cc.guard;
       Cmd cb = cc;
-      cb.n = 1, cb.flags = 0;
+      cb.n = 1, cb.flags = (cc.flags & kCmdAblit);
       int i = 0;
       SpecBatchStats st;
       e = spec_batch_loop(m, cb, std::vector<BatchEntry>{x}, wd, [&](int, const model::SampleOut& o, int row) {
@@ -702,6 +705,7 @@ void bcast_tf(comm::Ring& ring, const Cmd& c, std::vector<BatchEntry>& e, std::v
 std::vector<float> batch_tf_loop(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e,
                                  const std::vector<std::vector<int32_t>>& tokens, Watchdog& wd, const OnBatch& on,
                                  model::Sink* sink) {
+  m.set_ablit((c.flags & kCmdAblit) != 0);
   const int n = (int)e.size(), G = c.rows;
   const int gmax = getenv("DSGB10_TF_SESSROWS") ? model::kMaxRows : model::kMaxSessRows;  // exact: a test of long runs
   if (n < 1 || n > model::ops::kMaxSess || G < 1 || G > gmax || (int)tokens.size() != n)
@@ -751,6 +755,7 @@ std::vector<float> batch_tf_loop(model::Model& m, const Cmd& c, const std::vecto
 
 void batch_prefill_packed(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e,
                           const std::vector<std::vector<int32_t>>& tokens, Watchdog& wd, const OnBatch& on) {
+  m.set_ablit((c.flags & kCmdAblit) != 0);
   const int n = (int)e.size();
   std::vector<int> slots(n), lens(n), pos0(n);
   std::vector<model::Sampling> sps(n);
@@ -780,6 +785,7 @@ void batch_prefill_packed(model::Model& m, const Cmd& c, const std::vector<Batch
 // B3 (cmd.h): spec_loop's accounting per entry, over batch spec steps
 std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std::vector<BatchEntry>& e, Watchdog& wd,
                                        const OnBatch& on, SpecBatchStats* st, CopySrc* ext, int solo) {
+  m.set_ablit((c.flags & kCmdAblit) != 0);
   constexpr int kD = model::ops::kDrafts;
   g_t_wait.clear(), g_t_late.clear(), g_t_launch.clear();
   const int n = (int)e.size(), slot0 = m.slot();
@@ -1171,6 +1177,7 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
     (void)m.state_evicted();  // rank 0's server keeps track of the sessions
     if (c.op == kCmdStep) {
       wd.started = now_s();
+      m.set_ablit((c.flags & kCmdAblit) != 0);
       m.step(to_ctl(c), sampled, nullptr);
       wd.started = 0;
     } else if (c.op == kCmdDecode) {

@@ -150,6 +150,20 @@ struct Model::Impl {
   uint8_t *loop_ring_kv0[loop::kCoreLayers] = {}, *loop_ring_sc0[loop::kCoreLayers] = {};
   uint8_t *loop_ring_kv[loop::kCoreLayers] = {}, *loop_ring_sc[loop::kCoreLayers] = {};
   const loop::LayerLoRA* active_loop_lora(int L) const { return loop_st.active_lora(L, loop_depth, loop_pass); }
+
+  // Dual wo_b overlay banks (DSGB10_ABLIT_OVERLAY): [0]=official, [1]=overlay, L1-tiled FP8 + UE8M0 in host RAM
+  struct AblitLayer {
+    int layer = -1;
+    std::vector<uint8_t> wob[2];
+    std::vector<uint8_t> sob[2];
+  };
+  std::vector<AblitLayer> ablit_layers;
+  bool ablit_loaded = false;
+  bool ablit_active = false;
+  comm::Ring* ablit_ring = nullptr;
+  void load_ablit_overlay(const char* dir);
+  void set_ablit(bool on);
+  void prefill_refresh_wob();
   void loop_shared_expert(int L, int M, const bf16* y_in, const uint8_t* yq_in, const uint8_t* ys_in,
                           bf16* shout, const loop::LayerLoRA& ll, bool prefill_sp, int Q, int r0, int n);
   detail::KvSrc kvs0[kKvSlots];

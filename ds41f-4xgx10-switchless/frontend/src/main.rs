@@ -126,6 +126,7 @@ fn serve(args: &[String]) {
     let cfg = ServerConfig {
         model_name: opt(args, "--model-name").unwrap_or_else(|| "deepseek-v4.1-flash-uncensored".into()),
         loop_alias: args.iter().any(|a| a == "--loop-alias"),
+        ablit_alias: opt(args, "--ablit-alias").filter(|s| !s.is_empty()),
         api_key,
         max_tokens_cap: parse_opt(args, "--max-tokens", 0u32),
         prediction: args.iter().any(|a| a == "--prediction"),
