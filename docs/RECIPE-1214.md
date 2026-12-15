@@ -6,6 +6,9 @@ This branch packages the validated **DeepSeek-V4.1-Flash-1214** stack on a 4× N
 
 ```bash
 PROFILE=max-speed
+SLOTS=64
+KV_UNITS=112
+WIDE_ROWS=256
 MS_SET="HOST_WFE=7 PREFILL_INTERLEAVE=2 WIDE_FP4=15"
 ```
 
@@ -18,6 +21,7 @@ Why this **hybrid Wave 12** configuration won our controlled 3-axis A/B benchmar
 ## Included Patches & Community PRs
 
 ### Engine & Runtime
+- **PR #15 (Dynamic buddy KV unit pool `--kv-units` + `ops::reset_unit_state`):** Replaces static `SLOTS=36 / BIG_SLOTS=5` with a `112`-unit (`7.34M`-token) binary buddy pool shared across `64` logical slots, eliminating the 5-session cap for `>64K..1M` agents (verified live with **8 concurrent ~100K-token sessions / 797K total prompt tokens in 50.6s at 15.6–16.0K tok/s**) and lifting rank-0 free device memory from `1.85 → 4.39 GiB`. Clears `g_rep_init` and all 4 `dsml_state` lanes on slot bind (`buddy_test: ALL PASS`).
 - **PR #17 (`1M` warm batched prefill + `DSGB10_BATCH_MIN_MS`):** Extends `attention_p_batch` / `batch_prefill_packed` warm prefix batching from `16K` to full `1M` context and lowers the warm batch floor to `64`.
 - **PR #9 (`DSGB10_PREFILL_INTERLEAVE=2`):** Decodes 2 steps for active flights between 8K prefill chunks so cold 20K–35K arrivals do not stall active decoding agents.
 - **PR #26 (`fast-quality` profile + `guard_seed` + exact JSON):** Opt-in `PROFILE=fast-quality` plus host-side GPU guard re-seeding across paused decode slices (`guard_seed`).
@@ -30,6 +34,7 @@ Why this **hybrid Wave 12** configuration won our controlled 3-axis A/B benchmar
 - **16 KB CUDA `__constant__` CJK Logit Bitmask (`engine/model/cjk_ban_mask.h`):** Masks `36,008` tokens (Han ideographs, CJK punctuation, UTF-8 Han lead bytes `0xE4..0xE9`, and 14 literal `U+FFFD` mojibake tokens) across `sample.cu`, `CERT=2` (`model.cu`), and DSpark (`dspark.cu`). Auto-enabled on non-Han prompts, auto-unlocked on Han prompts, and explicitly controllable per request via `allow_cjk: true|false` (or `chat_template_kwargs.allow_cjk`) and `DSGB10_BAN_CJK={0,1,2}`.
 
 ### Frontend (`dsfront`) & Vision
+- **PR #19 (Prompt/stream disconnect cancel):** Wraps `start()` and `gen.next()` in `tokio::select!` on `tx.closed()` so client disconnects abort in-flight prefill/decode immediately (verified live: a `42,176`-token cold prompt cancelled after 1 chunk / `555 ms` / `0` decode tokens upon client drop at `0.25s`).
 - **1214 `_Prompt` special-span protection & `StreamParser` control-token marking (`62063ea`):** Ports `DeepSeek-V4.1-Flash-1214`'s `_Prompt` span tracking and `tokenize_prompt` (`Tokenizer::encode_spans`, `EncodedPrompt`, `SessionTable::plan_with_spans`) so literal `<think>`, `</think>`, `<｜DSML｜...>` in user prompts, code, diffs, and tool outputs encode via plain BPE instead of control token IDs, while template markers and assistant grounding tokens (`<｜ref｜>..<｜/polygon｜>`) retain special IDs. Adds `StreamParser::set_control_marks` so plain BPE control-tag strings in reasoning, content, and tool arguments round-trip untouched (`64/64` `cargo test --lib` passing).
 - **PR #11 (Track 2):** Incremental DSML tool-call streaming over SSE.
 - **PR #2:** Dual Prometheus `/metrics` (`tensorfold:*` and `vllm:*` series).
@@ -67,6 +72,7 @@ cp .env.example .env
 ./start.sh
 
 # Run C++ & Rust verification tests
+./ds41f-4xgx10-switchless/engine/build/server/buddy_test
 ./ds41f-4xgx10-switchless/engine/build/model/wave12_invariants_test
 ./ds41f-4xgx10-switchless/engine/build/server/spec_batch_test
 (cd ds41f-4xgx10-switchless/frontend && cargo test --lib)
