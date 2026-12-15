@@ -2,44 +2,72 @@
 
 This branch packages the validated **DeepSeek-V4.1-Flash-1214** stack on a 4× NVIDIA DGX Spark (GB10, TP=4, 400G ConnectX-7 hairpin) ring, built on top of `bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark` Wave 12 (`3448989`).
 
+## Selected Production Configuration
+
+```bash
+PROFILE=max-speed
+MS_SET="HOST_WFE=7 PREFILL_INTERLEAVE=2 WIDE_FP4=15"
+```
+
+Why this **hybrid Wave 12** configuration won our controlled 3-axis A/B benchmark (prioritizing code quality `pass@1`, `T>0` agentic decode speed & prefix reuse, and concurrent throughput):
+- **Unpruned Wave 12 quality (`PROFILE=max-speed`):** No MoE expert pruning (`DSGB10_OEA=2,24,9`, `DSGB10_THINK_OEA=2,24`, `DSGB10_THINK_EXACT=3`) and no relaxed draft acceptance (exact verification at all temperatures `T=0`, `T=0.6`, `T=1.0`, plus `DSGB10_EXACT_SOLO=136`). Lifted 10-task executable coding `pass@1` from **8/10 → 9/10** while keeping **0** Han/CJK leaks.
+- **Wave 12 drafting (`cfmlp_wave12.bin`, `DRAFT_DYN=2`, `--spec-gate ratio`, `COPY_ENTER=16`):** Lifted `T=0.6` thinking decode by **+13.8%** (`105.5 → 120.1 tok/s`) and `T=1.0` thinking decode by **+20.6%** (`89.2 → 107.6 tok/s`).
+- **4-bit wide concurrent decode (`WIDE_FP4=15`) + PR #17 + PR #9:** Lifted `8u@18K + cold 22K` aggregate throughput by **+29.8%** (`177.8 → 230.8 tok/s`, `22.2 → 28.8 tok/s/user`), cut warm TTFT `p95` by **4.9×** (`0.964s → 0.198s`, all 8 warm 18.5K agents packed into a single `187 ms` `batch_prefill_packed` pass), and cut cold 22K arrival TTFT by **2.26×** (`4.974s → 2.200s`) while decoding `10–22` tokens per active agent inside prefill gaps.
+- **`reasoning_effort="low"` note:** Per DeepSeek-V4.1-Flash-1017/1214's official `encoding/encoding.py` (`EFFORT_NAMES_1017`), `"low"` maps to `50/100`, `"high"` to `75/100`, and `"max"` to `100/100` (not a tokenization bug). Callers needing tighter thinking budgets can pass a numeric integer `reasoning_effort` (`1..100`, e.g., `15` or `25`) directly.
+
 ## Included Patches & Community PRs
 
 ### Engine & Runtime
-- **PR #26 (`fast-quality` profile + `guard_seed` + exact JSON):** Opt-in `PROFILE=fast-quality` (non-renormalized MoE pruning with adaptive batch core, `<think>`/`DSML`/`JSON` exact-routing protection, greedy-only `RELAX=2.0`, `cfmlp_cml.bin` draft gate), plus host-side GPU guard re-seeding across paused decode slices (`guard_seed`).
+- **PR #17 (`1M` warm batched prefill + `DSGB10_BATCH_MIN_MS`):** Extends `attention_p_batch` / `batch_prefill_packed` warm prefix batching from `16K` to full `1M` context and lowers the warm batch floor to `64`.
+- **PR #9 (`DSGB10_PREFILL_INTERLEAVE=2`):** Decodes 2 steps for active flights between 8K prefill chunks so cold 20K–35K arrivals do not stall active decoding agents.
+- **PR #26 (`fast-quality` profile + `guard_seed` + exact JSON):** Opt-in `PROFILE=fast-quality` plus host-side GPU guard re-seeding across paused decode slices (`guard_seed`).
 - **PR #32:** Fixes multi-CTA OEA PDL race (`pdl_wait()` in `k_oea_pass2`).
 - **PR #16:** Prevents in-place session + fork collision in `try_batch_start`.
 - **PR #14:** Aligns wide-step Engram pad rows across ranks and replicates last active token.
 - **PR #25:** Single race-free full-`R` `compressor_emit` launch + bounded 4 ms warm-arrival coalescing.
 - **PR #18:** Early `1024` and `2048` token KV prefix snapshots (`kSnapPos`).
-- **PR #13:** Opt-in ARM `WFET` host waits (`MS_SET="HOST_WFE=7"` → drops idle `dsgb10_rank` CPU to ~2% with zero speed loss).
+- **PR #13:** Opt-in ARM `WFET` host waits (`HOST_WFE=7` → drops idle `dsgb10_rank` CPU to ~2% with zero speed loss).
 - **16 KB CUDA `__constant__` CJK Logit Bitmask (`engine/model/cjk_ban_mask.h`):** Masks `36,008` tokens (Han ideographs, CJK punctuation, UTF-8 Han lead bytes `0xE4..0xE9`, and 14 literal `U+FFFD` mojibake tokens) across `sample.cu`, `CERT=2` (`model.cu`), and DSpark (`dspark.cu`). Auto-enabled on non-Han prompts, auto-unlocked on Han prompts, and explicitly controllable per request via `allow_cjk: true|false` (or `chat_template_kwargs.allow_cjk`) and `DSGB10_BAN_CJK={0,1,2}`.
 
 ### Frontend (`dsfront`) & Vision
+- **1214 `_Prompt` special-span protection & `StreamParser` control-token marking (`62063ea`):** Ports `DeepSeek-V4.1-Flash-1214`'s `_Prompt` span tracking and `tokenize_prompt` (`Tokenizer::encode_spans`, `EncodedPrompt`, `SessionTable::plan_with_spans`) so literal `<think>`, `</think>`, `<｜DSML｜...>` in user prompts, code, diffs, and tool outputs encode via plain BPE instead of control token IDs, while template markers and assistant grounding tokens (`<｜ref｜>..<｜/polygon｜>`) retain special IDs. Adds `StreamParser::set_control_marks` so plain BPE control-tag strings in reasoning, content, and tool arguments round-trip untouched (`64/64` `cargo test --lib` passing).
 - **PR #11 (Track 2):** Incremental DSML tool-call streaming over SSE.
 - **PR #2:** Dual Prometheus `/metrics` (`tensorfold:*` and `vllm:*` series).
 - **PR #21:** Raises `LoopGuard` identical-token threshold to `512` and eliminates all-identical n-gram false positives.
 - **PR #34:** `--max-tokens` defaults to `0` (follows full 1M context window instead of silently capping at `32,768`).
 - **Vision scaling:** `kMaxImages=200`, `--max-image-rows 80000`, `--max-image-rows-in-flight 80000`, `--max-body-mb 128`, `dsgx10-vision:v2` pointed at `DeepSeek-V4.1-Flash-1214`.
 
-## Verified Results (`DeepSeek-V4.1-Flash-1214`, `fast-quality + HOST_WFE=7`, 1M ctx)
+## Reproducible Before/After A/B Benchmark (`DeepSeek-V4.1-Flash-1214`, `bench.py`)
 
-| Workload | Result | Notes |
-|---|---|---|
-| `1u` Rust code (`T=0`, 450 tok) | **162.4 tok/s E2E / 171.6 pure decode** | `3.98` accepted drafts/step, 0 Han, 0 `U+FFFD` |
-| `1u` Thinking (`T=1.0`, 406 tok) | **129.3 tok/s E2E / 135.9 pure decode** | `2.01` accepted drafts/step, `finish=stop`, 0 Han |
-| `8u` Concurrent Tool + JSON | **291.6 agg tok/s** | `4/4` valid tool calls, `4/4` valid JSON, 0 Han |
-| `8u` Wide Batch (`T=0`, 2,400 tok) | **309.3 agg tok/s** | 2,400 tokens, 0 Han |
-| `c=1..32` Concurrency Sweep (300 tok/u) | `177.0 → 829.7 agg tok/s` | `177 / 102 / 73 / 48 / 36 / 26` tok/s per user |
-| Vision (`carrots.jpeg`) | **PASS** | `1214` vision weights (`266` tensors, `0.95 GiB`) |
-| `1K` Early Prefix Snapshot (PR #18) | **PASS** | `cached=1024` on turn 2 of 1.9K system prompt |
-| `max_tokens=65536` Uncapped (PR #34) | **PASS** | No cap header, full 1M ceiling |
+All runs use the identical 3-axis benchmark fixture (`T=0.6`, `reasoning_effort="low"`, 10 executable coding tasks, 4 agentic tool/JSON/literal-tag checks, `T=0/0.6/1.0` + `COPY=1` + `33.8K` cache latency probes, and `8u@18K warm + 22K cold` concurrent load):
 
-## Quick Start
+| Metric | Baseline (`fast-quality`, pre-patch) | Cand A (`fast-quality` + PR #17/#9 + `_Prompt`) | Cand B (`max-speed` W12 + PR #17/#9 + `_Prompt`) | **Winner: Cand C (`max-speed` + `WIDE_FP4=15` + PR #17/#9 + `_Prompt`)** |
+|---|---:|---:|---:|---:|
+| Coding `pass@1` (10 tasks) | `8/10` | `8/10` | **`9/10`** | **`9/10`** |
+| Coding med decode (tok/s, ms/tok) | `117.0` (`8.55`) | `138.2` (`7.24`) | `130.4` (`7.67`) | **`134.9` (`7.41`, +15.3%)** |
+| Coding mean wall (s) | `21.38` | `13.99` | `19.44` | **`17.36` (-18.8%)** |
+| Agentic `pass@1` (fixed fixture) | `3/4` | **`4/4`** | **`4/4`** | **`4/4` (100%)** |
+| Han/CJK leaks | `0` | `0` | `0` | **`0`** |
+| `think_low` `T=0.0` (tok/s) | `92.8` | `96.0` | `104.8` | **`105.5` (+13.7%)** |
+| `think_low` `T=0.6` (tok/s) | `105.5` | `105.4` | `114.5` | **`120.1` (+13.8%)** |
+| `think_low` `T=1.0` (tok/s) | `89.2` | `105.4` | `110.5` | **`107.6` (+20.6%)** |
+| `copy_edit` `T=0` (tok/s, secondary) | `455.4` | `454.5` | `443.9` | `427.9` |
+| `33.8K` cold / warm cached TTFT (s) | `7.76` / `0.155` | `2.48` / `0.119` | `2.47` / `0.114` | **`2.61` / `0.117` (3.0× cold)** |
+| `8u@18K + cold 22K` agg (tok/s, per-u) | `177.8` (`22.2/u`) | `254.8` (`31.9/u`) | `222.7` (`27.8/u`) | **`230.8` (`28.8/u`, +29.8%)** |
+| `8u` warm TTFT `p50` / `p95` (s) | `0.612` / `0.964` | `0.191` / `0.192` | `0.182` / `0.183` | **`0.197` / `0.198` (4.9× p95)** |
+| `8u` cold 22K arrival TTFT (s) | `4.974` | `2.304` | `2.240` | **`2.200` (2.26×)** |
+
+## Quick Start & Reproducing the Benchmark
 
 ```bash
 cp .env.example .env
 # Edit .env (LISTEN_ADDR, DATA_DIR, SLOTS=36 BIG_SLOTS=5 WIDE_ROWS=256 for 128 GB Sparks, ENABLE_VISION=1)
-./build.sh -j 8
+./build.sh -j 4
 ./prepare-weights.sh --official
 ./start.sh
+
+# Run C++ & Rust verification tests
+./ds41f-4xgx10-switchless/engine/build/model/wave12_invariants_test
+./ds41f-4xgx10-switchless/engine/build/server/spec_batch_test
+(cd ds41f-4xgx10-switchless/frontend && cargo test --lib)
 ```
