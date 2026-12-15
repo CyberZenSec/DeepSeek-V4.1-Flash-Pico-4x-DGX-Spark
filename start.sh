@@ -3,8 +3,8 @@
 # Reads .env (copied from .env.example) and fleet.conf (copied from fleet.conf.example).
 #
 # Usage:
-#   ./start.sh                    # Uses PROFILE from .env (default: max-speed)
-#   PROFILE=lossless ./start.sh   # Override to strictly lossless mode
+#   ./start.sh                    # Uses PROFILE from .env (default: lossless)
+#   PROFILE=max-speed ./start.sh  # Override to Wave 12 max-speed mode
 #   PROFILE=fast-quality ./start.sh  # Wave 11 max-speed's speed with its quality fixes (docs/FAST-QUALITY.md)
 #   PICO_EXTRA="--setenv ..." ./start.sh
 set -euo pipefail
@@ -17,10 +17,10 @@ ENV_PROFILE="${PROFILE:-}"
 [ -f "$ROOT/.env" ] && source "$ROOT/.env"
 [ -n "$ENV_PROFILE" ] && PROFILE="$ENV_PROFILE"
 
-PROFILE="${PROFILE:-max-speed}"
+PROFILE="${PROFILE:-lossless}"
 MS_DROP="${MS_DROP:-}"   # fast-quality: groups of approximations to leave out (see the profile below)
 MODEL_VARIANT="${MODEL_VARIANT:-official}"
-MODEL_NAME="${MODEL_NAME:-DeepSeek-V4.1-Flash-1017}"
+MODEL_NAME="${MODEL_NAME:-DeepSeek-V4.1-Flash-1214}"
 LISTEN_ADDR="${LISTEN_ADDR:-127.0.0.1 0.0.0.0}"
 LISTEN_PORT="${LISTEN_PORT:-8888}"
 API_KEY_FILE="${API_KEY_FILE:-$HOME/api-key}"

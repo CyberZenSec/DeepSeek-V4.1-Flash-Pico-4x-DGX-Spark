@@ -1,4 +1,4 @@
-# DeepSeek-V4.1-Flash-1214 on 4× NVIDIA DGX Spark (Pico v2 `Wave 12 Hybrid`)
+# DeepSeek-V4.1-Flash-1214 on 4× NVIDIA DGX Spark (Pico v2 `Wave 12 Lossless Default`)
 
 <p align="center">
   <img src="https://img.shields.io/badge/model-DeepSeek--V4.1--Flash--1214-0f172a?style=flat-square&labelColor=000000" alt="Model">
@@ -10,7 +10,7 @@
   <img src="https://img.shields.io/badge/license-MIT-f59e0b?style=flat-square&labelColor=000000" alt="License">
 </p>
 
-Production **4× NVIDIA DGX Spark (GB10, TP=4, switchless 2×200G ConnectX-7 hairpin)** recipe for **[`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)**, forked from [`bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark`](https://github.com/bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark) Wave 12 (`3448989`) with **PR #9, PR #15, PR #17, PR #19**, `WIDE_FP4=15`, `1214` `_Prompt` special-span protection, monotonic `EFFORT_LEVELS` (`--effort 25`), 16 KB CUDA CJK logit masking (`0` Chinese leaks), and `200`-image Vision support.
+Production **4× NVIDIA DGX Spark (GB10, TP=4, switchless 2×200G ConnectX-7 hairpin)** recipe for **[`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)**, forked from [`bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark`](https://github.com/bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark) Wave 12 (`3448989`) defaulting to exact FP8 **`PROFILE=lossless`** (`0` MXFP4 decode, `0` OEA pruning, `74.1%` macro sub-tests / `89.7%` micro on Terminal-Bench 4.1 with Claude Code `e75` + `256K` output limit, `99.3%` KV cache hit, `116–149 tok/s` at `138K` ctx) with **PR #9, PR #15, PR #17, PR #19**, simultaneous dual-model serving (`1214` + Blackfrost `a4.0`), `1214` `_Prompt` special-span protection, monotonic `EFFORT_LEVELS` (`--effort 25`), 16 KB CUDA CJK logit masking (`0` Chinese leaks), and `200`-image Vision support.
 
 👉 **Full 1214 recipe, configuration, and benchmarks:** **[`docs/RECIPE-1214.md`](docs/RECIPE-1214.md)** · Raw artifacts: **[`results/1214/`](results/1214/)**
 

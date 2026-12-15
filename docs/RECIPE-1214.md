@@ -7,7 +7,7 @@ This branch packages the validated **DeepSeek-V4.1-Flash-1214** stack on a 4× N
 ## Selected Production Configuration
 
 ```bash
-PROFILE=max-speed
+PROFILE=lossless
 MODEL_REPO=deepseek-ai/DeepSeek-V4.1-Flash-1214
 MODEL_NAME=DeepSeek-V4.1-Flash-1214
 SLOTS=64
@@ -16,8 +16,10 @@ KV_UNITS=112
 WIDE_ROWS=256
 ENABLE_VISION=1
 PICO_FRONT_EXTRA="--thinking --effort 25 --max-image-rows 80000 --max-image-rows-in-flight 80000 --max-body-mb 128"
-MS_SET="HOST_WFE=7 PREFILL_INTERLEAVE=2 WIDE_FP4=15"
+MS_SET="HOST_WFE=7 PREFILL_INTERLEAVE=2"
 ```
+
+> **Why `PROFILE=lossless` is now the default:** On our 63-trial **Terminal-Bench 4.1 (`terminal-bench-cpu-only`)** agentic evaluation (see below), switching from `PROFILE=max-speed` (`WIDE_FP4=15`) to exact FP8 **`PROFILE=lossless`** + `256K` `max_tokens` raised Claude Code `e75` macro unit-test accuracy by **`+16.7` points** (`57.4%` → **`74.1%`**, `89.7%` micro, `0` timeouts, `0` thinking-reserve cutoffs) while finishing **faster** end-to-end (`47.0m` vs `48.8m` average wall time, `-27%` wall time on the controlled 3-task A/B) because exact weights emit `14–38%` fewer meandering/retry tokens while still sustaining `116–149 tok/s` at `138K` context (`99.3%` KV cache hit). Set `PROFILE=max-speed` + `MS_SET="HOST_WFE=7 PREFILL_INTERLEAVE=2 WIDE_FP4=15"` only if maximizing raw `c=16..32` synthetic throughput.
 
 ### Model, Quantization & Memory Footprint
 - **Checkpoint:** `deepseek-ai/DeepSeek-V4.1-Flash-1214` (40 layers, 384 routed MoE experts + 1 shared, top-6 active, 64 attention heads, 4 KV-source layers `[2, 8, 14, 20]` with 2× compression + 128-tok SWA + TopK-512 sparse indexer, 2 Engram layers `[1, 14]`, 3-layer DSpark MTP block drafter, 32-layer Vision encoder).
@@ -76,6 +78,25 @@ Why this **hybrid Wave 12** configuration won our controlled 3-axis A/B benchmar
 | `8u@18K + cold 22K` agg (per-user) | `177.8 tok/s` (`22.2/u`) | **`230.1 tok/s` (`28.8/u`, +29.4%)** |
 | `8u@18K` warm TTFT `p95` | `964 ms` | **`190 ms` (5.1× faster)** |
 | Han / CJK leaks | `0` | **`0`** |
+
+## Terminal-Bench 4.1 Agentic Validation (63 Trials: Lossless vs Max-Speed & Claude Code vs OpenCode)
+
+Controlled evaluation on the fixed 10-task runnable slice of **`terminal-bench/terminal-bench-cpu-only`** (`T=1.0, top_p=1.0`, `1M` ctx, raw artifacts in [`results/1214/tb4-master-comparison.json`](../results/1214/tb4-master-comparison.json) & [`results/1214/tb4-master-comparison.md`](../results/1214/tb4-master-comparison.md)):
+
+| Run / Configuration | Harness | Effort | Full Pass | Macro Sub-Tests | Micro Sub-Tests | Timeouts | Reserve Cutoffs | Avg Wall |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **`PROFILE=lossless` + `256K` `max_tokens` (NEW DEFAULT)** | **Claude Code** | **`high` (75)** | **`3/10` (`30%`)** | **`74.1%`** | **`89.7%`** | **`0`** | **`0`** | **`47.0 m`** |
+| `PROFILE=max-speed` + `WIDE_FP4=15` (`32K` `max_tokens`) | Claude Code | `high` (75) | `3/10` (`30%`) | `57.4%` | `66.1%` | `1` | `10` | `48.8 m` |
+| `PROFILE=max-speed` + `WIDE_FP4=15` (effort sweep) | OpenCode | `low` (25) | `2/10` (`20%`) | `66.7%` | `78.1%` | `0` | `0` | `23.7 m` |
+| `PROFILE=max-speed` + `WIDE_FP4=15` (effort sweep) | OpenCode | `high` (75) | `1/10` (`10%`) | `53.0%` (`68.6%` no-TO) | `62.7%` | `3` | `0` | `47.5 m` |
+| `PROFILE=max-speed` + `WIDE_FP4=15` (effort sweep) | OpenCode | `medium` (50) | `0/10` (`0%`) | `46.8%` | `66.3%` | `4` | `0` | `51.6 m` |
+| `PROFILE=max-speed` + `WIDE_FP4=15` (effort sweep) | OpenCode | `max` (100) | `1/10` (`10%`) | `37.3%` | `53.0%` | `6` | `0` | `63.6 m` |
+
+Key takeaways:
+- **Exact FP8 (`PROFILE=lossless`) + `256K` output limit beats `max-speed` on both quality AND wall-clock time:** **`+16.7 pts` macro sub-tests** (`74.1%` vs `57.4%`), **`0` timeouts** (fixed `biped-contact-dynamics` 90m timeout → `100%` PASS in `76.5m`), **`0` thinking-reserve cutoffs** (vs `10` at `32K`), `116–149 tok/s` decode at `138K` ctx, and **`99.3%` KV cache hit** (`117.1M` input tokens).
+- **Controlled 3-task lossless A/B (`nextjs-performance`, `log-pipeline`, `cpp-to-rust`):** Flipped `nextjs-performance` from `5/7` FAIL → **`7/7` PASS** in **`9.4m` vs `16.3m`** (`-42%` wall time, `-38%` output tokens).
+- **Claude Code union across runs on the 10-task slice:** **`5/10` (`50.0%`)** full pass (`biped-contact-dynamics`, `kv-live-surgery`, `react-lead-form`, `vf2-speedup-networkx`, `nextjs-performance`) and **`80.3%`** best-of-runs macro sub-tests.
+- **Official model-card recommendation for agentic harnesses:** `PROFILE=lossless`, `T=1.0`, `top_p=1.0`, `context=1M`, `max_tokens=262144` (`256K`), `effort=high (75)` with Claude Code (`effort=25` for OpenCode).
 
 ## Included Patches & Community PRs
 
