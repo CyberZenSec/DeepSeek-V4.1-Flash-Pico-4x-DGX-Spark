@@ -93,6 +93,13 @@ Why this **hybrid Wave 12** configuration won our controlled 3-axis A/B benchmar
 - **Monotonic `EFFORT_LEVELS` (`13dfb9b`):** `none=0, minimal=1, low=25, medium=50, high=75, xhigh=90, ultra=95, max=100`.
 - **PR #11** (incremental DSML tool streaming) · **PR #2** (dual Prometheus `/metrics`) · **PR #21** (`LoopGuard` 512 threshold) · **PR #34** (`--max-tokens 0` follows full 1M context) · **Vision scaling** (`kMaxImages=200`, `80K` image rows, `dsgx10-vision:v2` pointed at `1214`).
 
+## Optional Abliterated Variant (`Blackfrost-AI/Ablagent` `deepseek-v4.1-flash-1214-a4.0`)
+
+`prepare-weights.sh --abliterated` (or `MODEL_VARIANT=abliterated` in `.env`) integrates the hash-locked **[`Blackfrost-AI/Ablagent` `deepseek-v4.1-flash-1214-a4.0`](https://github.com/Blackfrost-AI/Ablagent/tree/main/recipes/deepseek-v4.1-flash-1214-a4.0)** native FP8 DWM (`α = 4.0`, zero SFT) recipe directly into the 4× DGX Spark weight conversion pipeline:
+- **CPU-only sparse overlay (`~1.1 GB`, no GPU or `275 GB` shard copy required):** Sparse-clones the `~1 MB` recipe pack (including the bundled `801 KB` fresh-`1214` `hard32` direction bank), runs `scripts/verify_package.py`, builds the `26` patched `layer-00014..00039-wo-b.safetensors` files via `blackfrost_engine.build_fp8_overlay`, and verifies `0` shrunk scales and `0` non-target edits via `blackfrost_engine.verify_fp8_overlay`.
+- **100% protected-payload preservation:** Only the `52` `layers.14..39.attn.wo_b` + `.scale` tensors are redirected in `ckpt-ablit/model.safetensors.index.json`; all `L0–L13` weights, all `384` routed MXFP4 experts, Engram tables, Vision encoder, and all `2,401` DSpark MTP tensors remain byte-identical to upstream `DeepSeek-V4.1-Flash-1214`.
+- **Requirements:** `pip install numpy safetensors` on rank 0 before running `./prepare-weights.sh --abliterated` (remove existing `~/dsgb10/weights/rank*.dsw` first if switching from `official`).
+
 ## Quick Start & Reproducing the Benchmark
 
 ```bash

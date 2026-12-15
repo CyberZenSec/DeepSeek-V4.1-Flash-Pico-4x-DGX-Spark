@@ -1,5 +1,6 @@
 #!/bin/bash
-# Download DeepSeek-V4.1-Flash-1017 (official or Keys abliterated wo_b L10-35 overlay),
+# Download DeepSeek-V4.1-Flash-1214 (official or Blackfrost-AI/Ablagent native FP8 DWM a4.0
+# wo_b L14-39 overlay; legacy 1017 Keys wo_b L10-35 supported when MODEL_REPO contains 1017),
 # convert into per-rank .dsw files, pack Engram tables, and distribute across all 4 DGX Sparks.
 #
 # Usage (from rank 0 after ./build.sh):
@@ -53,20 +54,24 @@ fi
 
 CKPT_FOR_CONVERT="$OFFICIAL_DIR"
 if [ "$VARIANT" = "abliterated" ]; then
-  echo "=== [1b/4] Downloading Keys abliterated wo_b L10-35 overlay (drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated) ==="
-  ABLIT_DL="$DATA_DIR/ckpt-ablit-overlay"
   VIEW="$DATA_DIR/ckpt-ablit"
-  mkdir -p "$ABLIT_DL" "$VIEW"
-  "$HF_BIN" download drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated \
-    wo_b_l10_35_1017.safetensors --local-dir "$ABLIT_DL"
+  rm -rf "$VIEW"
+  mkdir -p "$VIEW"
 
-  find "$OFFICIAL_DIR" -mindepth 1 -maxdepth 1 -printf '%f\n' | while read -r name; do
-    [ "$name" = "model.safetensors.index.json" ] && continue
-    ln -sfn "$OFFICIAL_DIR/$name" "$VIEW/$name"
-  done
-  ln -sfn "$ABLIT_DL/wo_b_l10_35_1017.safetensors" "$VIEW/wo_b_l10_35_1017.safetensors"
+  if [[ "$MODEL_REPO" == *"1017"* ]]; then
+    echo "=== [1b/4] Downloading legacy 1017 Keys abliterated wo_b L10-35 overlay ==="
+    ABLIT_DL="$DATA_DIR/ckpt-ablit-overlay-1017"
+    mkdir -p "$ABLIT_DL"
+    "$HF_BIN" download drowzeys/keys-DeepSeek-V4.1-Flash-1017-Abliterated \
+      wo_b_l10_35_1017.safetensors --local-dir "$ABLIT_DL"
 
-  python3 - "$OFFICIAL_DIR/model.safetensors.index.json" "$VIEW/model.safetensors.index.json" <<'PY'
+    find "$OFFICIAL_DIR" -mindepth 1 -maxdepth 1 -printf '%f\n' | while read -r name; do
+      [ "$name" = "model.safetensors.index.json" ] && continue
+      ln -sfn "$OFFICIAL_DIR/$name" "$VIEW/$name"
+    done
+    ln -sfn "$ABLIT_DL/wo_b_l10_35_1017.safetensors" "$VIEW/wo_b_l10_35_1017.safetensors"
+
+    python3 - "$OFFICIAL_DIR/model.safetensors.index.json" "$VIEW/model.safetensors.index.json" <<'PY'
 import json, sys
 src, dst = sys.argv[1], sys.argv[2]
 idx = json.load(open(src))
@@ -82,8 +87,74 @@ for key in list(wm):
 if changed != 52:
     raise SystemExit(f"Expected 52 wo_b redirects, got {changed}")
 json.dump(idx, open(dst, "w"))
-print(f"Created abliterated overlay index ({changed} wo_b L10-35 redirects)")
+print(f"Created 1017 abliterated overlay index ({changed} wo_b L10-35 redirects)")
 PY
+  else
+    echo "=== [1b/4] Building Blackfrost-AI/Ablagent 1214 native FP8 DWM overlay (L14-L39 wo_b, alpha=4.0, CPU-only) ==="
+    ABLAGENT_REPO="${ABLAGENT_REPO:-https://github.com/Blackfrost-AI/Ablagent.git}"
+    ABLAGENT_RECIPE="${ABLAGENT_RECIPE:-recipes/deepseek-v4.1-flash-1214-a4.0}"
+    ABLAGENT_DIR="$DATA_DIR/ablagent-1214-a4.0"
+    OVERLAY_DIR="$DATA_DIR/ckpt-ablit-overlay-1214-a4.0"
+    WORK_DIR="$DATA_DIR/work-ablit-1214-a4.0"
+    mkdir -p "$WORK_DIR"
+
+    if [ ! -d "$ABLAGENT_DIR/$ABLAGENT_RECIPE" ]; then
+      rm -rf "$ABLAGENT_DIR"
+      git clone --depth 1 --filter=blob:none --sparse "$ABLAGENT_REPO" "$ABLAGENT_DIR"
+      git -C "$ABLAGENT_DIR" sparse-checkout set "$ABLAGENT_RECIPE"
+    fi
+
+    PACK_DIR="$ABLAGENT_DIR/$ABLAGENT_RECIPE"
+    (cd "$PACK_DIR" && python3 scripts/verify_package.py)
+
+    python3 - "$PACK_DIR/DWM_RECIPE/run-config.json" "$OFFICIAL_DIR" \
+      "$PACK_DIR/DWM_RECIPE/direction-bank/fresh-1214-hard32-direction-bank-l0-l39.npz" \
+      "$OVERLAY_DIR" "$WORK_DIR/run-config.local.json" <<'PY'
+import json, sys
+from pathlib import Path
+cfg_in, src_model, bank_path, overlay_dir, cfg_out = sys.argv[1:6]
+cfg = json.loads(Path(cfg_in).read_text())
+cfg["source"]["path"] = str(Path(src_model).resolve())
+cfg["direction_bank"]["path"] = str(Path(bank_path).resolve())
+cfg["output"]["path"] = str(Path(overlay_dir).resolve())
+Path(cfg_out).write_text(json.dumps(cfg, indent=2) + "\n")
+PY
+
+    if [ ! -f "$OVERLAY_DIR/overlay.index.json" ]; then
+      PYTHONPATH="$PACK_DIR/DWM_RECIPE/scripts" python3 -m blackfrost_engine.build_fp8_overlay \
+        --run-config "$WORK_DIR/run-config.local.json"
+    fi
+    PYTHONPATH="$PACK_DIR/DWM_RECIPE/scripts" python3 -m blackfrost_engine.verify_fp8_overlay \
+      --source "$OFFICIAL_DIR" \
+      --overlay "$OVERLAY_DIR" \
+      --output "$OVERLAY_DIR/verification.json"
+
+    find "$OFFICIAL_DIR" -mindepth 1 -maxdepth 1 -printf '%f\n' | while read -r name; do
+      [ "$name" = "model.safetensors.index.json" ] && continue
+      ln -sfn "$OFFICIAL_DIR/$name" "$VIEW/$name"
+    done
+    for sf in "$OVERLAY_DIR"/layer-*-wo-b.safetensors; do
+      ln -sfn "$sf" "$VIEW/$(basename "$sf")"
+    done
+
+    python3 - "$OFFICIAL_DIR/model.safetensors.index.json" "$OVERLAY_DIR/overlay.index.json" "$VIEW/model.safetensors.index.json" <<'PY'
+import json, sys
+src, ovl, dst = sys.argv[1:4]
+idx = json.load(open(src))
+ovl_wm = json.load(open(ovl))["weight_map"]
+wm = idx["weight_map"]
+changed = 0
+for key, fname in ovl_wm.items():
+    if key not in wm:
+        raise SystemExit(f"Overlay tensor {key} missing from base index")
+    wm[key] = fname
+    changed += 1
+if changed != 52:
+    raise SystemExit(f"Expected 52 wo_b L14-39 redirects, got {changed}")
+json.dump(idx, open(dst, "w"))
+print(f"Created 1214 Blackfrost a4.0 overlay index ({changed} wo_b L14-39 redirects; MoE/Vision/Engram/DSpark untouched)")
+PY
+  fi
   CKPT_FOR_CONVERT="$VIEW"
 fi
 
@@ -110,7 +181,8 @@ fi
 ln -sfn "$DATA_DIR/engram-src/engram-l1-r0of4.bin" "$DATA_DIR/engram/engram-l1-r0of4.bin"
 ln -sfn "$DATA_DIR/engram-src/engram-l14-r0of4.bin" "$DATA_DIR/engram/engram-l14-r0of4.bin"
 ln -sfn "$DATA_DIR/engram-src/engram_hashmap.bin" "$DATA_DIR/engram/engram_hashmap.bin"
-cp -f "$ROOT/cfmlp_wave3.bin" "$HOME/cfmlp_wave3.bin"
+[ -f "$ROOT/cfmlp_wave12.bin" ] && cp -f "$ROOT/cfmlp_wave12.bin" "$HOME/cfmlp_wave12.bin"
+[ -f "$ROOT/cfmlp_wave3.bin" ] && cp -f "$ROOT/cfmlp_wave3.bin" "$HOME/cfmlp_wave3.bin"
 cp -f "$SRC/tools/stack4/cfmlp_cml.bin" "$HOME/cfmlp_cml.bin"
 
 if [ ! -s "${API_KEY_FILE:-$HOME/api-key}" ]; then
@@ -141,7 +213,9 @@ copy_rank() {
     "$DATA_DIR/engram-src/engram-l14-r${r}of4.bin" \
     "$DATA_DIR/engram-src/engram_hashmap.bin" \
     "${xfer}:~/dsgb10/engram/"
-  scp -o BatchMode=yes "$HOME/cfmlp_wave3.bin" "$HOME/cfmlp_cml.bin" "${xfer}:~/"
+  for gate in "$HOME/cfmlp_wave12.bin" "$HOME/cfmlp_wave3.bin" "$HOME/cfmlp_cml.bin"; do
+    [ -f "$gate" ] && scp -o BatchMode=yes "$gate" "${xfer}:~/"
+  done
 }
 
 copy_rank 1 "$RANK1_SSH" "$RANK1_PREV_IP0"
