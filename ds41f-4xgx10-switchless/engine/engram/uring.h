@@ -2,6 +2,7 @@
 // One thread owns a ring. SQEs are used in ring order, so the SQ index array is the identity.
 #pragma once
 #include <linux/io_uring.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -65,6 +66,11 @@ class Uring {
   void register_buffers(const iovec* iov, unsigned n) {
     if (syscall(__NR_io_uring_register, fd_, IORING_REGISTER_BUFFERS, iov, n) < 0)
       die("io_uring register buffers: %s", strerror(errno));
+  }
+
+  // PR #37 (MiaAI-Lab/Picom-code): pin this ring's io-wq workers off the reader CPU (Linux 5.14+).
+  int iowq_affinity(const cpu_set_t& set) {
+    return syscall(__NR_io_uring_register, fd_, IORING_REGISTER_IOWQ_AFF, &set, sizeof(set)) < 0 ? -errno : 0;
   }
 
   // The next free SQE, zeroed, or nullptr when the ring is full.

@@ -106,6 +106,7 @@ struct StoreConfig {
                                       // a completion once 8 are pending or after 200 us). The engine takes
                                       // it from the fleet file's RANK<r>_ENGRAM_READ_BATCH
   int cpu = -1;                       // pin the worker to this CPU (best: an otherwise idle X925 core)
+  std::vector<int> iowq_avoid;        // CPUs io-wq workers must avoid (engine's other pinned threads)
 };
 
 // One Engram layer's rows for n_pos positions. The store fills the records it owns, packed in

@@ -7,7 +7,7 @@ This branch packages the validated **DeepSeek-V4.1-Flash-1214** stack on a 4× N
 ## Selected Production Configuration
 
 ```bash
-PROFILE=lossless
+PROFILE=balanced
 MODEL_REPO=deepseek-ai/DeepSeek-V4.1-Flash-1214
 MODEL_NAME=DeepSeek-V4.1-Flash-1214
 SLOTS=64
@@ -18,6 +18,8 @@ ENABLE_VISION=1
 PICO_FRONT_EXTRA="--thinking --effort 25 --max-image-rows 80000 --max-image-rows-in-flight 80000 --max-body-mb 128"
 MS_SET="HOST_WFE=7 PREFILL_INTERLEAVE=2"
 ```
+
+> **Why `PROFILE=balanced` is now the default:** Combines exact FP8 low-concurrency decode (`DEC_FP4=0`, `DEC_GATE=0`) and exact FP8 wide (`WIDE_FP4=0`) with MiaAI-Lab's lossless-accuracy **`OEA=4,12,9`** (keeps top-4 experts exact, `THINK_OEA=4,12`, `FQ_RENORM=0`), Wave 12's **`15.6–15.9K tok/s`** cold prefill, Wave 12's 100%-lossless ratio draft gate (`cfmlp_wave12.bin`), and **PR #37 Engram `iowq_affinity`** (which cut `c=8..32` TTFT by **3.6–4.4×**). Delivers exact Terminal-Bench 4.1 quality parity with `PROFILE=lossless` (`15/22` micro / `61.4%` macro on the 3-task A/B slice at `256K` `max_tokens`) while running **`+25–54%` faster at `c=1` (`125–154 tok/s`)**, **`+37–66%` faster at `c=8..16` (`342 / 555 tok/s`)**, **`+47%` faster at `c=32` (`691 tok/s`)**, and **`+35%` faster on cold prefill (`15.6–15.9K tok/s`)**. Set `PROFILE=lossless` if you need strict `0.0000` KL bit-exactness at `c≥8`, or `PROFILE=max-speed` for maximum raw synthetic throughput.
 
 > **Why `PROFILE=lossless` is now the default:** On our 63-trial **Terminal-Bench 4.1 (`terminal-bench-cpu-only`)** agentic evaluation (see below), switching from `PROFILE=max-speed` (`WIDE_FP4=15`) to exact FP8 **`PROFILE=lossless`** + `256K` `max_tokens` raised Claude Code `e75` macro unit-test accuracy by **`+16.7` points** (`57.4%` → **`74.1%`**, `89.7%` micro, `0` timeouts, `0` thinking-reserve cutoffs) while finishing **faster** end-to-end (`47.0m` vs `48.8m` average wall time, `-27%` wall time on the controlled 3-task A/B) because exact weights emit `14–38%` fewer meandering/retry tokens while still sustaining `116–149 tok/s` at `138K` context (`99.3%` KV cache hit). Set `PROFILE=max-speed` + `MS_SET="HOST_WFE=7 PREFILL_INTERLEAVE=2 WIDE_FP4=15"` only if maximizing raw `c=16..32` synthetic throughput.
 
@@ -107,6 +109,11 @@ Key takeaways:
 - **PR #26 (`fast-quality` profile + `guard_seed` + exact JSON)** · **PR #32** (OEA PDL race fix) · **PR #16** (fork collision fix) · **PR #14** (Engram pad alignment) · **PR #25** (race-free `compressor_emit`) · **PR #18** (`1024`/`2048` early KV snapshots) · **PR #13** (`HOST_WFE=7` ~2% idle CPU).
 - **16 KB CUDA `__constant__` CJK Logit Bitmask (`engine/model/cjk_ban_mask.h`):** Masks `36,008` Han/CJK/mojibake tokens across `sample.cu`, `CERT=2`, and `dspark.cu` (auto-enabled on non-Han prompts, auto-unlocked on Han prompts, overridable via `allow_cjk`).
 - **NAS-safe `evict_cache.py` (`0b2d8d9`):** Removes global `os.sync()` so `systemctl restart` never blocks on unrelated NAS writeback.
+- **MiaAI-Lab `v1.3` / `Picom-code` upgrades integrated (`PROFILE=balanced`):**
+  - **PR #37 (`IORING_REGISTER_IOWQ_AFF`):** Pins Engram's `io-wq` kernel workers off CPU 9 and other pinned engine CPUs (`{5, 6, 12, 15}`), cutting concurrent `c=8..32` TTFT by **3.6–4.4×** (`c=8` `0.89s → 0.25s`, `c=16` `1.51s → 0.39s`, `c=32` `2.77s → 0.63s`).
+  - **Commit `537b29f` (`serve.cpp`):** Replaces the `rot_` 100%-CPU spin-wait when flights wait on slots with a 2 ms sleep + 10 s rate-limited diagnostic log.
+  - **Gentler `OEA=4,12,9` + `THINK_OEA=4,12` + `FQ_RENORM=0`:** Keeps top-4 experts exact in wide batches (`c≥9` rows) while leaving `c=1..2` strictly exact FP8.
+  - **Nested `function.namespace` fix (`frontend/src/server.rs`):** Preserves `function.namespace` alongside top-level `tool.namespace`.
 
 ### Frontend (`dsfront`) & Vision
 - **PR #19 (Prompt/stream disconnect cancel):** Aborts in-flight prefill/decode immediately on client disconnect (`42,176`-token cold prompt cancelled in `555 ms` / `0` decode tokens).

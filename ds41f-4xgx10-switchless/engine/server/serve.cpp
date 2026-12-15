@@ -697,8 +697,8 @@ class Server {
             admit(std::move(e.rq));
           }
         }
-      } else if (!rot_.empty()) {
-        run();
+      } else if (!rot_.empty() && !run()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
       }
     }
     // the stop ends what is paused or held with an error (Io::stopping): "the server is stopping"
@@ -2190,7 +2190,7 @@ class Server {
   // to its end, or until a new request that can have a slot pauses them all (prefill first), or, while
   // requests wait for a slot, for a turn of o_.slice tokens. Then they wait again: the paused ones first, in
   // their order, those whose turn is over last.
-  void run() {
+  bool run() {
     std::vector<Flight> fl;
     std::set<uint64_t> keep;
     std::deque<Flight> later;  // big_slots / loop / ablit isolation
@@ -2218,7 +2218,16 @@ class Server {
       fl.push_back(std::move(f));
     }
     for (auto it = later.rbegin(); it != later.rend(); ++it) rot_.push_front(std::move(*it));
-    if (fl.empty()) return;
+    if (fl.empty()) {
+      if (unix_now() - rot_wait_log_ >= 10.0) {
+        int mx = 0;
+        for (const Flight& f : rot_) mx = std::max(mx, need_clamped(f.rq));
+        rot_wait_log_ = unix_now();
+        std::printf("serve: %zu request(s) wait in the rotation: no slot fits (need up to %d positions)\n",
+                    rot_.size(), mx);
+      }
+      return false;
+    }
     const bool turns = o_.slice > 0 && !rot_.empty();  // requests wait for a slot: a turn each
     std::vector<uint32_t> why(fl.size());
     if (fl.size() == 1) why[0] = decode_one(fl[0], turns);
@@ -2231,6 +2240,7 @@ class Server {
       else finish(fl[k], why[k]);
     }
     for (auto it = paused.rbegin(); it != paused.rend(); ++it) rot_.push_front(std::move(*it));
+    return true;
   }
 
   // Whether flight f's session is live in a slot that holds what it may reach (it can decode without a prefill).
@@ -2662,6 +2672,7 @@ class Server {
   std::vector<uint64_t> slot_;  // the session whose working state each slot holds (0: none)
   BuddyPool buddy_;             // dynamic contiguous KV unit allocator (--kv-units > 0)
   std::deque<Flight> rot_;      // requests between their first token and their end, in turn
+  double rot_wait_log_ = 0;     // rate-limited wait-in-rotation log timestamp
   std::deque<Request> held_, ready_, wait_;  // submits for a session in flight; those let go when it ended;
                                              // those waiting for a slot
   std::set<uint64_t> flying_, later_;  // the sessions in flight; RELEASEs of them, applied at their end

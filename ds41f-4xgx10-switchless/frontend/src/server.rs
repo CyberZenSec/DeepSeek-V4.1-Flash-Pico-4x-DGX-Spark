@@ -645,7 +645,7 @@ fn tool_payload(t: &Value) -> Result<Value, String> {
         }
     }
     let mut tool = json!({"type": "function", "function": Value::Object(out)});
-    if let Some(ns) = t.get("namespace").filter(|v| !v.is_null()) {
+    if let Some(ns) = t.get("namespace").or_else(|| f.get("namespace")).filter(|v| !v.is_null()) {
         tool["namespace"] = ns.clone(); // 1017's encoding qualifies the name with it; V4.1's ignores it
     }
     Ok(tool)

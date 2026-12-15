@@ -3,7 +3,7 @@
 # Reads .env (copied from .env.example) and fleet.conf (copied from fleet.conf.example).
 #
 # Usage:
-#   ./start.sh                    # Uses PROFILE from .env (default: lossless)
+#   ./start.sh                    # Uses PROFILE from .env (default: balanced)
 #   PROFILE=max-speed ./start.sh  # Override to Wave 12 max-speed mode
 #   PROFILE=fast-quality ./start.sh  # Wave 11 max-speed's speed with its quality fixes (docs/FAST-QUALITY.md)
 #   PICO_EXTRA="--setenv ..." ./start.sh
@@ -17,7 +17,7 @@ ENV_PROFILE="${PROFILE:-}"
 [ -f "$ROOT/.env" ] && source "$ROOT/.env"
 [ -n "$ENV_PROFILE" ] && PROFILE="$ENV_PROFILE"
 
-PROFILE="${PROFILE:-lossless}"
+PROFILE="${PROFILE:-balanced}"
 MS_DROP="${MS_DROP:-}"   # fast-quality: groups of approximations to leave out (see the profile below)
 MODEL_VARIANT="${MODEL_VARIANT:-official}"
 MODEL_NAME="${MODEL_NAME:-DeepSeek-V4.1-Flash-1214}"
@@ -197,6 +197,40 @@ case "$PROFILE" in
       )
     fi
     ;;
+  balanced)
+    # Exact FP8 decode (DEC_FP4=0, DEC_GATE=0) + exact FP8 wide (WIDE_FP4=0) + MiaAI-Lab lossless-accuracy
+    # OEA=4,12,9 (keeps top-4 experts exact, FQ_RENORM=0, THINK_EXACT=3, THINK_OEA=4,12) + Wave 12 16K prefill
+    # + 100%-lossless ratio draft gate (cfmlp_wave12.bin): ~154 tok/s c=1, ~15.4-16K cold prefill, lossless quality.
+    test -f "$CF_MLP_FILE" || { echo "ERROR: Missing $CF_MLP_FILE"; exit 1; }
+    ARGS+=(
+      "--setenv" "DSGB10_CF_MLP=$CF_MLP_FILE"
+      "--setenv" "DSGB10_DEC_FP4=0"
+      "--setenv" "DSGB10_DEC_GATE=0"
+      "--setenv" "DSGB10_WIDE_FP4=0"
+      "--setenv" "DSGB10_WIDE_BF16RS=1"
+      "--setenv" "DSGB10_WIDE_WOA_FP8=1"
+      "--setenv" "DSGB10_WIDE_THRESH=0.12"
+      "--setenv" "DSGB10_WIDE_COST=24,2.2,70,0.24"
+      "--setenv" "DSGB10_L2PF=d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60"
+      "--setenv" "DSGB10_PF_ATTN32=3"
+      "--setenv" "DSGB10_PF_WOA_FP8=1"
+      "--setenv" "DSGB10_PF_DENSE_FP4=12"
+      "--setenv" "DSGB10_PF_MOE_FP4=1"
+      "--setenv" "DSGB10_PF_MHC_PARTS=1"
+      "--setenv" "DSGB10_PF_MHC_R=16"
+      "--setenv" "DSGB10_PF_MOE_AT=10"
+      "--setenv" "DSGB10_PF_MOE_AT_BF16=1"
+      "--setenv" "DSGB10_PF_MOE_BF16RS=1"
+      "--setenv" "DSGB10_DRAFT_DYN=2"
+      "--spec-gate" "ratio"
+      "--spec-row-ms" "15.39,18.55,21.76,24.63,27.67,30.54,33.44,36.33"
+      "--setenv" "DSGB10_THINK_EXACT=3"
+      "--setenv" "DSGB10_THINK_OEA=4,12"
+      "--setenv" "DSGB10_THINK_EXACT_WIDE_MAXR=0"
+      "--setenv" "DSGB10_OEA=4,12,9"
+      "--setenv" "DSGB10_FQ_RENORM=0"
+    )
+    ;;
   lossless)
     test -f "$CF_MLP_LOSSLESS_FILE" || { echo "ERROR: Missing $CF_MLP_LOSSLESS_FILE"; exit 1; }
     ARGS+=(
@@ -210,7 +244,7 @@ case "$PROFILE" in
     )
     ;;
   *)
-    echo "ERROR: Unknown PROFILE='$PROFILE' (expected: max-speed | fast-quality | lossless)"
+    echo "ERROR: Unknown PROFILE='$PROFILE' (expected: balanced | max-speed | fast-quality | lossless)"
     exit 2
     ;;
 esac

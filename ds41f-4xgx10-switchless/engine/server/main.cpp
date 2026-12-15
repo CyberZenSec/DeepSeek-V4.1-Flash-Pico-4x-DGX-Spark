@@ -670,6 +670,7 @@ int main(int argc, char** argv) {
     sc.shard[0] = a.shard[0];
     sc.shard[1] = a.shard[1];
     sc.cpu = 9;
+    sc.iowq_avoid = {5, 6, 12, 15};  // keep io-wq off ring proxies, serve I/O, and main thread
     sc.cache_bytes = (size_t)a.engram_cache_mib << 20;
     sc.read_batch = a.engram_read_batch;  // the fleet file's, for this rank's SSD
     store = std::make_unique<engram::Store>(sc, *emap);

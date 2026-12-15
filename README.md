@@ -1,4 +1,4 @@
-# DeepSeek-V4.1-Flash-1214 on 4× NVIDIA DGX Spark (Pico v2 `Wave 12 Lossless Default`)
+# DeepSeek-V4.1-Flash-1214 on 4× NVIDIA DGX Spark (Pico v2 `Wave 12 Balanced`)
 
 <p align="center">
   <img src="https://img.shields.io/badge/model-DeepSeek--V4.1--Flash--1214-0f172a?style=flat-square&labelColor=000000" alt="Model">
@@ -10,7 +10,7 @@
   <img src="https://img.shields.io/badge/license-MIT-f59e0b?style=flat-square&labelColor=000000" alt="License">
 </p>
 
-Production **4× NVIDIA DGX Spark (GB10, TP=4, switchless 2×200G ConnectX-7 hairpin)** recipe for **[`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)**, forked from [`bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark`](https://github.com/bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark) Wave 12 (`3448989`) defaulting to exact FP8 **`PROFILE=lossless`** (`0` MXFP4 decode, `0` OEA pruning, `74.1%` macro sub-tests / `89.7%` micro on Terminal-Bench 4.1 with Claude Code `e75` + `256K` output limit, `99.3%` KV cache hit, `116–149 tok/s` at `138K` ctx) with **PR #9, PR #15, PR #17, PR #19**, simultaneous dual-model serving (`1214` + Blackfrost `a4.0`), `1214` `_Prompt` special-span protection, monotonic `EFFORT_LEVELS` (`--effort 25`), 16 KB CUDA CJK logit masking (`0` Chinese leaks), and `200`-image Vision support.
+Production **4× NVIDIA DGX Spark (GB10, TP=4, switchless 2×200G ConnectX-7 hairpin)** recipe for **[`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)**, forked from [`bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark`](https://github.com/bonellisystems/DeepSeek-V4.1-Flash-Pico-4x-DGX-Spark) Wave 12 (`3448989`) defaulting to **`PROFILE=balanced`** (exact FP8 decode `DEC_FP4=0` + exact FP8 wide `WIDE_FP4=0` + MiaAI-Lab lossless-accuracy `OEA=4,12,9` / `FQ_RENORM=0` + Wave 12 `15.6–15.9K tok/s` cold prefill + 100%-lossless ratio draft gate + PR #37 Engram `iowq_affinity`: **`125–154 tok/s`** `c=1`, **`342 tok/s`** `c=8` @ `0.25s` TTFT, **`555 tok/s`** `c=16` @ `0.39s` TTFT, **`691 tok/s`** `c=32` @ `0.63s` TTFT, exact quality parity with `PROFILE=lossless` on Terminal-Bench 4.1) with **PR #9, PR #15, PR #17, PR #19**, simultaneous dual-model serving (`1214` + Blackfrost `a4.0`), `1214` `_Prompt` special-span protection, monotonic `EFFORT_LEVELS` (`--effort 25`), 16 KB CUDA CJK logit masking (`0` Chinese leaks), and `200`-image Vision support.
 
 👉 **Full 1214 recipe, configuration, and benchmarks:** **[`docs/RECIPE-1214.md`](docs/RECIPE-1214.md)** · Raw artifacts: **[`results/1214/`](results/1214/)**
 
