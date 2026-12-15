@@ -1,5 +1,10 @@
 # DeepSeek-V4.1-Flash-1017 on 4× NVIDIA DGX Spark (Pico v2 `spark-max`)
 
+> **Latest Production Recipe (`DeepSeek-V4.1-Flash-1214`, Wave 12 Hybrid + PR #9/#15/#17/#19 + `WIDE_FP4=15` + `--effort 25`):** See **[`docs/RECIPE-1214.md`](docs/RECIPE-1214.md)** for full benchmarks (`730–1,258 tok/s @ c=32`, `15.5K tok/s` cold prefill to `256K`, `0.17s` warm `256K` cache hit, `7.34M` dynamic buddy KV pool, `9/10` code + `4/4` agentic, `0` CJK leaks) and reproducible artifacts in [`results/1214/`](results/1214/).
+>
+> ![DeepSeek-V4.1-Flash-1214 Overview](docs/assets/01-overview-specs.png)
+
+
 <p align="center">
   <img src="https://img.shields.io/badge/model-DeepSeek--V4.1--Flash--1017-0f172a?style=flat-square&labelColor=000000" alt="Model">
   <img src="https://img.shields.io/badge/hardware-4x%20NVIDIA%20DGX%20Spark%20(GB10)-76b900?style=flat-square&labelColor=000000" alt="Hardware">
