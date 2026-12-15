@@ -9,6 +9,7 @@ PROFILE=max-speed
 SLOTS=64
 KV_UNITS=112
 WIDE_ROWS=256
+PICO_FRONT_EXTRA="--thinking --effort 25 --max-image-rows 80000 --max-image-rows-in-flight 80000 --max-body-mb 128"
 MS_SET="HOST_WFE=7 PREFILL_INTERLEAVE=2 WIDE_FP4=15"
 ```
 
@@ -16,6 +17,7 @@ Why this **hybrid Wave 12** configuration won our controlled 3-axis A/B benchmar
 - **Unpruned Wave 12 quality (`PROFILE=max-speed`):** No MoE expert pruning (`DSGB10_OEA=2,24,9`, `DSGB10_THINK_OEA=2,24`, `DSGB10_THINK_EXACT=3`) and no relaxed draft acceptance (exact verification at all temperatures `T=0`, `T=0.6`, `T=1.0`, plus `DSGB10_EXACT_SOLO=136`). Lifted 10-task executable coding `pass@1` from **8/10 → 9/10** while keeping **0** Han/CJK leaks.
 - **Wave 12 drafting (`cfmlp_wave12.bin`, `DRAFT_DYN=2`, `--spec-gate ratio`, `COPY_ENTER=16`):** Lifted `T=0.6` thinking decode by **+13.8%** (`105.5 → 120.1 tok/s`) and `T=1.0` thinking decode by **+20.6%** (`89.2 → 107.6 tok/s`).
 - **4-bit wide concurrent decode (`WIDE_FP4=15`) + PR #17 + PR #9:** Lifted `8u@18K + cold 22K` aggregate throughput by **+29.8%** (`177.8 → 230.8 tok/s`, `22.2 → 28.8 tok/s/user`), cut warm TTFT `p95` by **4.9×** (`0.964s → 0.198s`, all 8 warm 18.5K agents packed into a single `187 ms` `batch_prefill_packed` pass), and cut cold 22K arrival TTFT by **2.26×** (`4.974s → 2.200s`) while decoding `10–22` tokens per active agent inside prefill gaps.
+- **Default `--effort 25` (measured Pareto sweet spot):** Sweeping `chat/0`, `10`, `15`, `25`, `35`, `50` on `bench.py` showed a trained-anchor U-curve where `effort=25` cuts thinking tokens by **40.4%** (`1,925 → 1,146`) and mean coding wall time by **29.0%** (`19.60s → 13.91s`, **1.41× faster**) while holding **9/10 coding pass@1** and **4/4 agentic** (untrained values `10`/`15` backfire to `1,519–2,025` think tokens). Non-thinking `chat` mode (`thinking=false`, exposed via `deepseek-fast-local`) runs **5.3× faster** (`3.68s`, **169.7 tok/s**) with **4/4 agentic** and **7/10 coding**.
 - **`reasoning_effort="low"` note:** Per DeepSeek-V4.1-Flash-1017/1214's official `encoding/encoding.py` (`EFFORT_NAMES_1017`), `"low"` maps to `50/100`, `"high"` to `75/100`, and `"max"` to `100/100` (not a tokenization bug). Callers needing tighter thinking budgets can pass a numeric integer `reasoning_effort` (`1..100`, e.g., `15` or `25`) directly.
 
 ## Included Patches & Community PRs

@@ -58,7 +58,8 @@ def evict_path(p, seen):
         pass
 
 
-os.sync()
+# Avoid global os.sync() which blocks on slow remote/NAS mounts during background writes;
+# FADV_DONTNEED safely drops clean local page cache without stalling on unrelated filesystems.
 before = mem_free_gb()
 seen = set()
 for g in GLOBS:
